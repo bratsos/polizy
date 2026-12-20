@@ -35,6 +35,8 @@ The schema is the heart of polizy. It defines your authorization model: what rel
 
 ## Schema Structure
 
+Only explicitly declared names count. A JavaScript property such as `constructor` is valid only if declared in the schema. `defineSchema` rejects references to missing relations or actions. Checks deny unknown actions, and writes reject unknown relations.
+
 ```typescript
 import { defineSchema } from "polizy";
 
@@ -251,6 +253,8 @@ runtime, a `SchemaError`.
 
 ## Runtime Custom Roles (withRoleScaffold)
 
+Reserve distinct names for the assignee group and each generated capability. A collision between `assigneeRelation` and a generated `cap_<action>` raises `SchemaError`.
+
 **0.5.0** lets end users define their own named roles **at runtime** — without a
 schema change — as long as those roles bundle the **existing**, type-safe action
 vocabulary (the common "permissions matrix": new role columns, fixed permission
@@ -345,6 +349,8 @@ were silently ignored during group traversal.)
 > end-user-custom-roles recipe.
 
 ## Field-Level Objects (0.3.0)
+
+For field-enabled types, writes validate both endpoints. A malformed ID such as `#title` or `doc1#` raises `SchemaError` even when it appears as a member or child. `allowMany` validates the whole batch before writing any grant.
 
 Field-level identifiers let an object id carry a field after the separator
 (default `#`): `document:doc1#summary`. A grant on the **base** object (`doc1`)

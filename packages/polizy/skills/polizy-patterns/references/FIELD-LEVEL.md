@@ -442,6 +442,10 @@ await authz.check({
 > If you need deep sections to inherit from the top, grant at each section level
 > or model sections as a hierarchy. (`document` must be in `fieldLevelObjects`.)
 
+## Validating writes
+
+For field-enabled types, writes validate both endpoints. A malformed ID such as `#title` or `doc1#` raises `SchemaError` even when it appears as a member or child. `allowMany` validates the whole batch before writing any grant.
+
 ## Best Practices
 
 1. **Declare `fieldLevelObjects`** - Field ids do nothing until the type opts in

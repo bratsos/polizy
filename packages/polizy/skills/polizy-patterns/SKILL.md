@@ -432,6 +432,8 @@ Operators: `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`. `attribute`
 supports dot-paths (`"user.tier"`). Combine with `validSince`/`validUntil` — all
 predicates AND the time window must pass.
 
+Every segment of a context path must be an own property. A missing value denies access even for `ne` and `nin`. For `ne`, the two values must have the same JSON scalar type. For `nin`, every entry must be a JSON scalar and a nonempty list must contain at least one entry of the context value's type. An empty exclusion list accepts any present JSON scalar.
+
 ---
 
 ## Pattern 11: Batch Checks for List Endpoints
