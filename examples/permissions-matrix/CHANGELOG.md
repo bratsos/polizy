@@ -1,5 +1,12 @@
 # example-permissions-matrix
 
+## 0.1.6
+
+### Patch Changes
+
+- Updated dependencies [e0a77c7]
+  - polizy@0.8.1
+
 ## 0.1.5
 
 ### Patch Changes
