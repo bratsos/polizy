@@ -80,6 +80,17 @@ describe("withRoleScaffold (runtime structure)", () => {
 });
 
 describe("withRoleScaffold (validation)", () => {
+  it("rejects an assignee name that would be overwritten by a capability", () => {
+    assert.throws(
+      () =>
+        withRoleScaffold(base, {
+          grantable: ["view_bookings"],
+          assigneeRelation: "cap_view_bookings",
+        }),
+      SchemaError,
+    );
+  });
+
   it("throws if the assignee relation already exists", () => {
     assert.throws(
       () =>

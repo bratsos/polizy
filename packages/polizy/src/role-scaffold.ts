@@ -161,7 +161,7 @@ export function withRoleScaffold<
       );
     }
     const capName = `${capPrefix}${action}`;
-    if (Object.hasOwn(baseRelations, capName)) {
+    if (Object.hasOwn(relations, capName)) {
       throw new SchemaError(
         `Role scaffold cannot add capability relation '${capName}': it already exists in the schema.`,
       );
