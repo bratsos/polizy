@@ -468,6 +468,12 @@ All errors extend `PolizyError`; import the specific classes from `"polizy"`.
 | `ConfigurationError: Authorization schema is required.` | Missing `schema` | Provide schema in constructor |
 | `StorageError` | Adapter operation failed (e.g. Prisma DB error) | Inspect `.cause`; check DB/migration |
 
+### Diagnosing incomplete subject lists
+
+With `maxDepthBehavior: "throw"` (the default), `listSubjects`, `countSubjects` and `someoneCan` can raise `MaxDepthExceededError` when a valid parent path leads to a new ancestor beyond the depth limit. A cycle back to an already visited object and action does not count as truncation. In `"deny"` mode, results are limited to paths within the depth budget.
+
+Check the action mapping and the shortest valid path. Group and hierarchy edges share the depth budget. A shorter route to a nested group can bring its members back within the limit.
+
 ### Diagnosing denials after upgrading to 0.8
 
 Every segment of a context path must be an own property. A missing value denies access even for `ne` and `nin`. For `ne`, the two values must have the same JSON scalar type. For `nin`, every entry must be a JSON scalar and a nonempty list must contain at least one entry of the context value's type. An empty exclusion list accepts any present JSON scalar.

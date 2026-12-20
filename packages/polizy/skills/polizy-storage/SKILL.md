@@ -280,9 +280,7 @@ export const authz = new AuthSystem({ storage, schema });
 | Large `listTuples`/`listAccessibleObjects` results | Page with `{ limit, offset }` |
 | Bulk grants | Use `allowMany(grants[])` or `storage.write(tuples[])` |
 
-`check()` is memoized per call (no exponential blow-up on deep/wide group or
-hierarchy graphs; cycles terminate), and `listAccessibleObjects` scales with the
-subject's reachable set rather than scanning the whole tuple table. See
+Use `withReadScope` to share reads across a request. Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields. See
 [PERFORMANCE.md](references/PERFORMANCE.md).
 
 ## Common Issues

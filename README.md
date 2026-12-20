@@ -253,7 +253,7 @@ const why = await authz.explain({ who: { type: "user", id: "carol" }, canThey: "
 await authz.listTuples({ subject: { type: "user", id: "alice" } }, { limit: 50, offset: 0 });
 ```
 
-`listAccessibleObjects` scales with the subject's reachable set (no full-table scan).
+Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
 
 ## Consistency & read-after-write
 

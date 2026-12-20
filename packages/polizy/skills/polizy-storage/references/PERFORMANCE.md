@@ -12,14 +12,9 @@ Two former cliffs are fixed in the engine — you do not need to work around the
   time instead of re-traversing exponentially, and **cycles terminate safely**
   (a membership loop no longer hangs or blows the stack). You can model real org
   graphs without hand-pruning them for performance.
-- **`listAccessibleObjects` no longer full-scans the tuple table.** In 0.2.x and earlier it
-  effectively did `findTuples({})` and filtered in memory. In 0.3.0 its cost
-  scales with the **subject's reachable set** (the groups/folders they can
-  traverse), not the total number of tuples in the system. Reverse expansion
-  (`listSubjects`) is similarly bounded.
+- Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
 
-Memoization is per-call, not across calls — repeated identical `check()`s still
-re-run. For that, add an application-level cache (see Caching Strategies below).
+Use `withReadScope` or `checkMany` for multiple checks in one request.
 
 ## Performance Factors
 
@@ -397,15 +392,7 @@ yourself to get figures for your own hardware and storage adapter.
 - **`checkMany()` is ~3x faster than N separate `check()` calls.** It shares a
   single reader across the batch instead of re-establishing one per check. Prefer
   it whenever you have a list of permission questions to answer together.
-- **`listSubjects` / `listAccessibleObjects` are output-linear and sub-second at
-  scale.** `listSubjects` expands backward from the grant over membership edges,
-  and `listAccessibleObjects` derives each object's action set in one forward
-  sweep — neither runs a per-candidate / per-(object × action) check, so cost
-  scales with the **reachable set / answer size**, not the tuple count. This
-  holds in both depth modes. The one hard requirement is indexing **both** read
-  paths (subject- and object-anchored, above) — an object-anchored read without
-  its index degrades to a full table scan and reintroduces super-linear cost.
-  Still narrow with `ofType` / `canThey` and paginate large results.
+- **Listing cost depends on the schema.** Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields. Index both subject and object lookups. For field-enabled schemas, measure the cost of reading each hierarchy relation as well.
 - **`someoneCan` short-circuits**; **`countSubjects` / `countAccessibleObjects`
   compute the full set today** (`O(reachable)`), so they cost about the same as
   the corresponding list call.
@@ -430,6 +417,6 @@ I/O, ~100× the engine's actual cost, not polizy).
 5. **Batch + idempotent writes** - Use `allowMany` / `storage.write` in bulk;
    re-grants upsert, they don't duplicate.
 6. **Paginate reads** - `listTuples` / `listAccessibleObjects` take
-   `{ limit, offset }`; `listAccessibleObjects` no longer full-scans.
+   `{ limit, offset }`. A small page can still require traversing the full result set.
 7. **Clean up regularly** - Remove expired tuples (prefer direct SQL at scale).
 8. **Monitor actively** - Track latency and depth warnings.
