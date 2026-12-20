@@ -1491,6 +1491,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         `Relation '${String(tuple.relation)}' is not defined in the schema.`,
       );
     }
+    this.validateFieldId(tuple.subject);
     this.validateFieldId(tuple.object);
     const results = await this.storage.write([
       tuple as InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
@@ -1536,6 +1537,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           `Relation '${String(g.toBe)}' is not defined in the schema.`,
         );
       }
+      this.validateFieldId(g.who);
       this.validateFieldId(g.onWhat);
     }
     const inputs = grants.map((g) => ({

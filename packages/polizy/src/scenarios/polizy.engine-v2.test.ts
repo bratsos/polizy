@@ -251,6 +251,35 @@ describe("engine v2", () => {
       );
     });
 
+    it("validates field ids in the subject position before writing any tuple", async () => {
+      const bad = { type: "document", id: "#title" } as const;
+      const folder = { type: "folder", id: "f1" } as const;
+      await assert.rejects(
+        authz.setParent({ child: bad, parent: folder, as: "folderParent" }),
+        /Invalid field id/,
+      );
+      await assert.rejects(
+        authz.addMember({
+          member: bad,
+          group: { type: "team", id: "t" },
+          as: "member",
+        }),
+        /Invalid field id/,
+      );
+      await assert.rejects(
+        authz.allowMany([
+          { who: { type: "user", id: "u" }, toBe: "viewer", onWhat: folder },
+          {
+            who: { type: "document", id: "d#" },
+            toBe: "viewer",
+            onWhat: folder,
+          },
+        ]),
+        /Invalid field id/,
+      );
+      assert.deepEqual(await storage.findTuples({}), []);
+    });
+
     it("does not treat an empty base as a wildcard", async () => {
       // No grant exists; a query with a leading separator must not match anything.
       assert.equal(
