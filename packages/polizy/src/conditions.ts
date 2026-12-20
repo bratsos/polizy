@@ -19,13 +19,14 @@ const resolvePath = (
   path: string,
 ): unknown =>
   path.split(".").reduce<unknown>((acc, key) => {
-    if (acc && typeof acc === "object") {
+    if (acc && typeof acc === "object" && Object.hasOwn(acc, key)) {
       return (acc as Record<string, unknown>)[key];
     }
     return undefined;
   }, context);
 
 const compare = (predicate: AttributePredicate, actual: unknown): boolean => {
+  if (actual === undefined) return false;
   const { operator, value } = predicate;
   switch (operator) {
     case "eq":

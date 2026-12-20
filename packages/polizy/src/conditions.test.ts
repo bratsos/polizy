@@ -86,6 +86,22 @@ describe("isConditionValid", () => {
         false,
       );
     });
+    it("requires an own context value even for negative comparisons", () => {
+      for (const predicate of [
+        cond("user.tier", "ne", "free"),
+        cond("user.tier", "nin", ["free"]),
+      ]) {
+        for (const ctx of [
+          undefined,
+          {},
+          { user: {} },
+          { user: { tier: undefined } },
+          { user: Object.create({ tier: "pro" }) },
+        ]) {
+          assert.equal(isConditionValid(predicate, ctx), false);
+        }
+      }
+    });
     it("ne", () => {
       assert.equal(
         isConditionValid(cond("tier", "ne", "free"), { tier: "pro" }),
