@@ -102,6 +102,23 @@ describe("isConditionValid", () => {
         }
       }
     });
+    it("requires a comparable type for ne and nin, including mixed lists", () => {
+      for (const tier of [1, true, null, {}, [], Number.NaN]) {
+        assert.equal(
+          isConditionValid(cond("tier", "ne", "free"), { tier }),
+          false,
+        );
+        assert.equal(
+          isConditionValid(cond("tier", "nin", ["free"]), { tier }),
+          false,
+        );
+      }
+      const mixed = cond("tier", "nin", ["free", 1, null]);
+      assert.equal(isConditionValid(mixed, { tier: 2 }), true);
+      assert.equal(isConditionValid(mixed, { tier: "pro" }), true);
+      assert.equal(isConditionValid(mixed, { tier: null }), false);
+      assert.equal(isConditionValid(mixed, { tier: false }), false);
+    });
     it("ne", () => {
       assert.equal(
         isConditionValid(cond("tier", "ne", "free"), { tier: "pro" }),

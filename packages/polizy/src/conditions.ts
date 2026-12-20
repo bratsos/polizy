@@ -25,18 +25,30 @@ const resolvePath = (
     return undefined;
   }, context);
 
+const isScalar = (v: unknown): v is JsonScalar =>
+  v === null ||
+  typeof v === "string" ||
+  typeof v === "boolean" ||
+  (typeof v === "number" && Number.isFinite(v));
+
+const sameType = (a: JsonScalar, b: JsonScalar) => typeof a === typeof b;
+
 const compare = (predicate: AttributePredicate, actual: unknown): boolean => {
-  if (actual === undefined) return false;
+  if (!isScalar(actual)) return false;
   const { operator, value } = predicate;
   switch (operator) {
     case "eq":
       return actual === value;
     case "ne":
-      return actual !== value;
+      return sameType(actual, value) && actual !== value;
     case "in":
-      return Array.isArray(value) && value.includes(actual as JsonScalar);
+      return Array.isArray(value) && value.includes(actual);
     case "nin":
-      return Array.isArray(value) && !value.includes(actual as JsonScalar);
+      return (
+        Array.isArray(value) &&
+        (value.length === 0 || value.some((item) => sameType(actual, item))) &&
+        !value.includes(actual)
+      );
     case "gt":
     case "gte":
     case "lt":
