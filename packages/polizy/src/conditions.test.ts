@@ -220,3 +220,27 @@ describe("isConditionValid", () => {
     });
   });
 });
+
+it("rejects malformed attribute containers and operands before matching", () => {
+  for (const attributes of [null, false, "", 0]) {
+    assert.equal(
+      isConditionValid({ attributes } as unknown as Condition),
+      false,
+    );
+  }
+  for (const [operator, value] of [
+    ["eq", undefined],
+    ["ne", undefined],
+    ["ne", ["pro"]],
+    ["ne", {}],
+    ["nin", [["pro"]]],
+    ["in", ["pro", ["free"]]],
+    ["lt", Number.POSITIVE_INFINITY],
+  ] as const) {
+    const condition = {
+      attributes: [{ attribute: "tier", operator, value }],
+    } as unknown as Condition;
+    for (const tier of ["pro", 1, null, undefined])
+      assert.equal(isConditionValid(condition, { tier }), false);
+  }
+});

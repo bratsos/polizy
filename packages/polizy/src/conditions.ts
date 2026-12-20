@@ -38,22 +38,31 @@ const compare = (predicate: AttributePredicate, actual: unknown): boolean => {
   const { operator, value } = predicate;
   switch (operator) {
     case "eq":
-      return actual === value;
+      return isScalar(value) && actual === value;
     case "ne":
-      return sameType(actual, value) && actual !== value;
+      return isScalar(value) && sameType(actual, value) && actual !== value;
     case "in":
-      return Array.isArray(value) && value.includes(actual);
-    case "nin":
-      return (
-        Array.isArray(value) &&
-        (value.length === 0 || value.some((item) => sameType(actual, item))) &&
-        !value.includes(actual)
-      );
+    case "nin": {
+      if (!Array.isArray(value)) return false;
+      let comparable = value.length === 0;
+      let matched = false;
+      for (const item of value) {
+        if (!isScalar(item)) return false;
+        if (sameType(actual, item)) comparable = true;
+        if (actual === item) matched = true;
+      }
+      return operator === "in" ? matched : comparable && !matched;
+    }
     case "gt":
     case "gte":
     case "lt":
     case "lte": {
-      if (typeof actual !== "number" || typeof value !== "number") return false;
+      if (
+        typeof actual !== "number" ||
+        typeof value !== "number" ||
+        !Number.isFinite(value)
+      )
+        return false;
       if (operator === "gt") return actual > value;
       if (operator === "gte") return actual >= value;
       if (operator === "lt") return actual < value;
@@ -81,7 +90,9 @@ export const isConditionValid = (
   condition: Condition | undefined,
   context?: Record<string, unknown>,
 ): boolean => {
-  if (!condition) return true;
+  if (condition === undefined) return true;
+  if (!condition || typeof condition !== "object" || Array.isArray(condition))
+    return false;
 
   const now = Date.now();
 
@@ -94,7 +105,7 @@ export const isConditionValid = (
     if (Number.isNaN(until) || until <= now) return false;
   }
 
-  if (condition.attributes) {
+  if (condition.attributes !== undefined) {
     if (!Array.isArray(condition.attributes)) return false;
     for (const predicate of condition.attributes) {
       if (
