@@ -343,3 +343,31 @@ it("signals unseen ancestors past the cap in both reverse paths", async () => {
     assert.deepEqual(await a.listSubjects({ ...q, canThey: "delete" }), []);
   }
 });
+
+it("revisits a group reached more directly after a longer path", async () => {
+  const authz = new AuthSystem({
+    schema: { ...schema, fieldLevelObjects: ["document" as const] },
+    storage: new InMemoryStorageAdapter(),
+    defaultCheckDepth: 3,
+    maxDepthBehavior: "deny",
+  });
+  const team = (id: string) => ({ type: "team" as const, id });
+  const who = { type: "user", id: "u" } as const;
+  const onWhat = { type: "document", id: "d" } as const;
+  await authz.allow({ who: team("A"), toBe: "viewer", onWhat });
+  for (const [from, to] of [
+    ["B", "A"],
+    ["C", "B"],
+    ["D", "C"],
+    ["D", "A"],
+    ["E", "D"],
+  ] as const) {
+    await authz.addMember({ member: team(from), group: team(to) });
+  }
+  await authz.addMember({ member: who, group: team("E") });
+  const q = { onWhat, canThey: "view" as const, ofType: "user" as const };
+  assert.equal(await authz.check({ who, ...q }), true);
+  assert.deepEqual(await authz.listSubjects(q), [who]);
+  assert.equal(await authz.countSubjects(q), 1);
+  assert.equal(await authz.someoneCan(q), true);
+});

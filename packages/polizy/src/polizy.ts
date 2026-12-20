@@ -970,7 +970,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         await this.collectGroupMembers(
           tuple.subject,
           addCandidate,
-          new Set(),
+          new Map(),
           0,
           reader,
         );
@@ -2126,14 +2126,16 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   private async collectGroupMembers(
     group: { type: string; id: string },
     add: (s: { type: string; id: string }) => void,
-    seen: Set<string>,
+    seen: Map<string, number>,
     depth: number,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<void> {
     if (depth > this.defaultCheckDepth) return;
     const k = reader.identity(group);
-    if (seen.has(k)) return;
-    seen.add(k);
+    // A shorter route leaves more budget for nested members.
+    const prior = seen.get(k);
+    if (prior !== undefined && prior <= depth) return;
+    seen.set(k, depth);
     if (group.id === PUBLIC_ID) {
       // A wildcard `{type, "*"}` matches every concrete group of that type, so
       // members of ALL groups of this type inherit. Over-inclusion is harmless
