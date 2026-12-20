@@ -4,7 +4,7 @@ description: Router for the polizy authorization library. Use when the user ment
 license: MIT
 metadata:
   author: bratsos
-  version: "0.7.0"
+  version: "0.8.1"
   repository: https://github.com/bratsos/polizy
 ---
 
@@ -36,8 +36,12 @@ migration", "get me from 0.1 to the newest version"), route to
 [`migrations/README.md`](./migrations/README.md) — the upgrade router. It detects
 the installed and previous versions, finds the relevant migration guides, and
 applies them **in order, step by step** (e.g. `0.2→0.3→0.4→…`) up to the newest
-version available. Each published release bundles the full `migrations/` history,
-so multi-version jumps work.
+version available.
+
+When upgrading to 0.8, read the [0.7 to 0.8 guide](./migrations/migrate-0.7-to-0.8.md)
+before deploying. Tenant types containing `:` or `/` need an ownership review.
+The guide first shipped in 0.8.1. For projects already on 0.8.0, check whether
+the review was completed.
 
 ## Quick Concepts
 
@@ -50,7 +54,7 @@ so multi-version jumps work.
 | **Action** | Intent: `view`, `edit`, `delete` — mapped to relations |
 | **Condition** | Optional time window (`validSince`/`validUntil`) and/or attribute predicates (ABAC) |
 
-## Capabilities (0.7.x)
+## Capabilities (0.8.x)
 
 - **Checks & queries:** `check`, `checkMany` (batch), `checkOrThrow`, `explain`
   (why allowed/denied; accepts an optional 2nd arg, never throws `MaxDepthExceededError`, and includes `tuple: StoredTuple` on `direct`, `wildcard`, `group`, and `hierarchy` nodes),

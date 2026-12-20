@@ -385,6 +385,12 @@ Implement the `StorageAdapter` interface (`write`, `delete`, `findTuples`, `find
 * **Conditions** cover time windows and attribute predicates — not a full policy language.
 * **No consistency tokens (yet).** `consistency: "strong"` pins one operation to a point-in-time snapshot, and `contextualTuples` give read-your-writes — but there are no Zanzibar "zookies"/new-enemy protection *across* operations. That layer is deferred until `polizy` grows caching/replicas that make it meaningful; today reads reflect committed tuples.
 
+## Migrating to 0.8
+
+**Before deploying**, check whether any tenant **type** contains `:` or `/`. Audit affected role ownership and reconcile stored assignments and grants. The Prisma tables stay the same. Custom adapters should also check their deletion filters.
+
+The [0.7 to 0.8 migration guide](packages/polizy/skills/polizy/migrations/migrate-0.7-to-0.8.md) covers these steps, stricter condition checks and listing behavior. It first shipped in 0.8.1 and also applies to 0.8.0.
+
 ## Migrating to 0.7.0
 
 0.7.0 adds Prisma 7 and Prisma 8 support, transaction-client binding (`PrismaAdapter(tx)` / `PrismaRoleCatalog(tx)`), `tuple: StoredTuple` on non-field `ExplainNode`s, `ReadOnlyStorage` and `Relation` type exports, and 6 new `polizy/storage-tests` contract checks. See [migrate-0.6-to-0.7.md](packages/polizy/skills/polizy/migrations/migrate-0.6-to-0.7.md) for the full checklist.

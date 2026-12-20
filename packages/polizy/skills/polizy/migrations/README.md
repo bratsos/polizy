@@ -12,29 +12,21 @@ This skill activates when a user says things like:
 - "what do I need to change after upgrading polizy?"
 - "get me from polizy 0.1 to the newest version"
 
-The router's job is to figure out **which migration guides to apply, in order**,
-given the version delta — and to apply them **step by step** even across several
-releases (e.g. `0.2.0 → 0.7.0` applies `0.2→0.3`, then `0.3→0.4`, then
-`0.4→0.5`, then `0.5→0.6`, then `0.6→0.7`). The user should already have run their package manager's upgrade
-command before invoking this; if not, run it for them (see "Package manager
-reference" below).
+Apply the guides in release order. For example, a project moving from `0.6.1` to
+`0.8.1` needs the 0.6 to 0.7 and 0.7 to 0.8 guides. For a planned upgrade, record
+the current version before updating the package. For an upgrade in progress,
+use the lockfile history to identify the previous version.
 
-## How multi-version upgrades work (why this is future-proof)
+## How multi-version upgrades work
 
-Every published `polizy` release bundles the **complete** `migrations/` history
-inside the npm package. So once the user upgrades to the newest version, the
-installed package contains every `migrate-X.Y-to-A.B.md` from the beginning up to
-that version. The router:
+Use the migration guides bundled with the target package. The 0.7 to 0.8 guide
+first shipped in 0.8.1. If a project installed 0.8.0, check for outstanding
+[0.8 migration steps](./migrate-0.7-to-0.8.md) before deploying or continuing to
+a later version. Review affected role ownership before changing stored data.
 
-1. Reads the **previously installed** version (what they were on).
-2. Reads the **now-installed** version (what they upgraded to — the newest they
-   could resolve).
-3. Loads every migration guide whose step lies in `(previous, installed]` and
-   applies them in ascending order.
-
-This works for any gap and any future release: a user on `0.2.0` upgrading to a
-future `1.0.0` will have `migrate-0.2-to-0.3`, `0.3-to-0.4`, … `0.9-to-1.0`
-bundled in the `1.0.0` package, and the router walks them in sequence.
+1. Identify the previous and target versions.
+2. Load the guides between those versions, oldest first.
+3. Check the required actions for each guide and verify the relevant behavior.
 
 ## Step 0 — Detect the project layout
 
@@ -144,9 +136,9 @@ Look in the installed package's bundled skill directory:
 node_modules/polizy/skills/polizy/migrations/
 ```
 
-Files are named `migrate-X.Y-to-A.B.md`. If the package didn't ship a
-`migrations/` dir (very old build), fall back to the repo on GitHub:
-`https://github.com/bratsos/polizy/tree/main/skills/polizy/migrations`.
+Files are named `migrate-X.Y-to-A.B.md`. If a required step is missing, look in
+[the repository's migration directory](https://github.com/bratsos/polizy/tree/main/packages/polizy/skills/polizy/migrations).
+A missing file alone does not mean there are no migration steps.
 
 ```bash
 ls node_modules/polizy/skills/polizy/migrations/ 2>/dev/null
@@ -159,10 +151,11 @@ Shipped migration guides:
 - [`migrate-0.4-to-0.5.md`](./migrate-0.4-to-0.5.md)
 - [`migrate-0.5-to-0.6.md`](./migrate-0.5-to-0.6.md)
 - [`migrate-0.6-to-0.7.md`](./migrate-0.6-to-0.7.md)
+- [`migrate-0.7-to-0.8.md`](./migrate-0.7-to-0.8.md)
 
 ## Step 4 — Build the ordered migration chain
 
-Given previous = `P` and installed = `I`, select every `migrate-X.Y-to-A.B.md`
+Compare numeric major and minor pairs, ignoring the patch component. Given previous = `P` and installed = `I`, select every `migrate-X.Y-to-A.B.md`
 whose **source** `X.Y >= P` and **target** `A.B <= I`, sorted ascending by source
 version, and apply them in that order. Example for `0.2.0 → 0.4.0`:
 
@@ -171,7 +164,7 @@ version, and apply them in that order. Example for `0.2.0 → 0.4.0`:
 
 **Patch releases** (e.g. `0.2.1 → 0.2.3`) have no guide — they ship no breaking
 changes. If the user reports breaking behavior on a patch bump, check the
-changelog. Treat the `X.Y` minor as the migration unit.
+changelog. For `0.8.0 → 0.8.1`, surface the previously missing 0.7 to 0.8 guide. Skip any work already completed.
 
 ## Step 5 — Walk through each migration, in order
 
@@ -253,8 +246,8 @@ Tick-box recap of the required actions.
 When publishing a new minor/major version of `polizy`:
 
 1. Write `skills/polizy/migrations/migrate-PREV-to-CURRENT.md` **before** tagging.
-2. Bump `metadata.version` in `skills/polizy/SKILL.md` to the new version.
+2. Align `metadata.version` in all six `SKILL.md` files with the package release and check the capabilities heading.
 3. Keep `"skills"` in the package's `files` array and keep the **full**
    `migrations/` history in the published package — consumers need every step to
    walk multi-version upgrades.
-4. Update this router only if the detection/chaining convention itself changes.
+4. List the new guide above and check the upgrade links in the README and the packaged skills.

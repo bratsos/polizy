@@ -4,7 +4,7 @@ description: Setup and installation guide for the polizy authorization library. 
 license: MIT
 metadata:
   author: bratsos
-  version: "0.7.0"
+  version: "0.8.1"
   repository: https://github.com/bratsos/polizy
 ---
 
@@ -254,6 +254,8 @@ After setup, use these skills:
 - **[polizy-schema](../polizy-schema/SKILL.md)** - Design your authorization model (relations, actions, multiple group/hierarchy relations, field-level objects)
 - **[polizy-patterns](../polizy-patterns/SKILL.md)** - Implement authorization scenarios
 - **[polizy-storage](../polizy-storage/SKILL.md)** - Production storage setup, custom adapters (validated with the published `polizy/storage-tests` suite), performance
+
+> **Upgrading to 0.8?** Check the [role and storage migration guide](../polizy/migrations/migrate-0.7-to-0.8.md) before deployment. Version 0.8.1 adds the guide missing from 0.8.0. The existing Prisma tables are compatible.
 
 > **New in 0.7.0:** `PrismaAdapter` and `PrismaRoleCatalog` support Prisma 6, 7, and 8 as well as interactive transaction clients (`tx`). `ExplainNode` adds `tuple: StoredTuple` on non-field nodes, and `ReadOnlyStorage`/`Relation` are exported from `polizy`. See [migrate-0.6-to-0.7.md](../polizy/migrations/migrate-0.6-to-0.7.md).
 
