@@ -406,3 +406,37 @@ test("an empty action mapping stops inheritance in both lists and checks", async
     [],
   );
 });
+
+test("a child linked to a field inherits a grant on the field's base", async () => {
+  const schema = defineSchema({
+    relations: {
+      editor: { type: "direct" },
+      viewer: { type: "direct" },
+      parent: { type: "hierarchy" },
+    },
+    actionToRelations: { view: ["viewer"], edit: ["editor"] },
+    hierarchyPropagation: { view: ["edit"] },
+    fieldLevelObjects: ["doc"],
+  });
+  const a = new AuthSystem({ schema, storage: new InMemoryStorageAdapter() });
+  const who = { type: "user", id: "u" };
+  const doc = (id: string) => ({ type: "doc" as const, id });
+  await a.allow({ who, toBe: "editor", onWhat: doc("p") });
+  await a.setParent({ child: doc("d"), parent: doc("p#title") });
+  await a.setParent({
+    child: doc("expired"),
+    parent: doc("p#title"),
+    condition: { validUntil: new Date(0) },
+  });
+  await a.setParent({ child: doc("p"), parent: doc("d#title") });
+  assert.equal(await a.check({ who, onWhat: doc("d"), canThey: "view" }), true);
+  const { accessible } = await a.listAccessibleObjects({
+    who,
+    ofType: "doc",
+    canThey: "view",
+  });
+  assert.deepEqual(
+    accessible.map((e) => e.object.id),
+    ["d"],
+  );
+});

@@ -1379,13 +1379,29 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // 3. Descend the hierarchy from accessible objects to their descendants.
     //    Each descendant is verified with check() below, so an over-inclusive
     //    candidate set is harmless. No full-table scan is performed.
-    const queue: TypedObject<S>[] = Array.from(potential.values());
-    const walkedParents = new Set<string>();
-    while (queue.length > 0) {
-      const parent = queue.shift() as TypedObject<S>;
-      const pk = reader.identity(parent);
-      if (walkedParents.has(pk)) continue;
-      walkedParents.add(pk);
+    // Iterating a Map also visits new keys appended during the traversal.
+    // Every distinct candidate (including a newly discovered base) runs once.
+    let fieldChildren: Map<string, TypedObject<S>[]> | undefined;
+    for (const parent of potential.values()) {
+      if (isFieldType(this.schema, parent.type)) {
+        // A point lookup on p cannot see a child linked to p#field. There
+        // is no field prefix filter, so index those links once per operation.
+        if (!fieldChildren) {
+          fieldChildren = new Map();
+          for (const relation of this.hierRels) {
+            for (const link of await reader.findTuples({ relation })) {
+              const base = this.baseObject(link.object);
+              if (!base || !isConditionValid(link.condition, context)) continue;
+              const key = reader.identity(base);
+              const children = fieldChildren.get(key) ?? [];
+              children.push(link.subject as TypedObject<S>);
+              fieldChildren.set(key, children);
+            }
+          }
+        }
+        for (const child of fieldChildren.get(reader.identity(parent)) ?? [])
+          addPotential(child);
+      }
       for (const hierRel of this.hierRels) {
         const childLinks = await reader.findTuples({
           relation: hierRel,
@@ -1393,11 +1409,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         });
         for (const link of childLinks) {
           if (!isConditionValid(link.condition, context)) continue;
-          const child = link.subject as TypedObject<S>;
-          if (!potential.has(reader.identity(child))) {
-            addPotential(child);
-            queue.push(child);
-          }
+          addPotential(link.subject);
         }
       }
     }
