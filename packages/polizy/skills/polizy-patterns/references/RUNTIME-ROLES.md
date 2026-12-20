@@ -185,8 +185,7 @@ await roles.grantToRole(frontDesk, "issue_refunds");
 await roles.revokeFromRole(frontDesk, "issue_refunds");
 ```
 
-`permissionMatrix(tenant)` backs the whole grid in **one read** — the fixed
-permission rows plus every role column with the set of actions it grants:
+The matrix reads capability tuples on the tenant and consults the optional catalog for role names and labels. A cataloged role granted access only to a booking has an empty `can` set in the workspace matrix. Use `getRolePermissions(role)` to inspect actions across all resources. Use `check()` to evaluate a specific request.
 
 ```typescript
 const matrix = await roles.permissionMatrix(acme);
@@ -247,6 +246,8 @@ await authz.check({
 `hierarchy` hop). See [Pattern 13](../SKILL.md#pattern-13-debugging-with-explain).
 
 ## Type Safety
+
+Keep `assigneeRelation` distinct from every generated capability. For example, with the default prefix and `view_bookings` grantable, choosing `cap_view_bookings` as the assignee relation raises `SchemaError`.
 
 The action vocabulary stays compile-time-checked; only the role **name** is a
 runtime string.
@@ -326,6 +327,8 @@ await authz.check({
 ```
 
 ## Deleting & Inspecting Roles
+
+Registries sharing one catalog instance serialize `assignRole` and `deleteRole` for the same role. If writers use separate catalog instances or processes, coordinate them in the database. A shared table alone does not provide this ordering.
 
 `deleteRole` cascades the role's **capabilities first, then its memberships**, and
 reports the counts:
@@ -433,7 +436,7 @@ existing permissions), that belongs in the schema, with a deploy. See
    role.
 3. **Configure a catalog in production** so empty roles are listable and unknown
    roles fail loudly on `assignRole`.
-4. **Use `permissionMatrix` for the grid** — one read backs the whole UI.
+4. **Use `permissionMatrix` for the grid** — each cell represents a capability on that tenant.
 5. **Set `defaultGroupRelation`** if you want explicit, future-proof inference of
    your own group relation alongside the scaffold's `assignee`.
 

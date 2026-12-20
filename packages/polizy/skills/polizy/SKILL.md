@@ -75,11 +75,10 @@ the review was completed.
 - **Runtime custom roles:** `withRoleScaffold(schema, …)` merges a generic role
   scaffold into a schema (type-preserving) and `RoleRegistry` gives typed sugar —
   `defineRole`, `grantToRole`/`revokeFromRole`, `assignRole`/`unassignRole`,
-  `deleteRole`, `listRoles`, `permissionMatrix` (one read backing a
-  click-to-toggle roles × permissions UI). Roles are **pure tuples**: a custom
+  `deleteRole`, `listRoles`, `permissionMatrix` (tenant-scoped grants). Roles are **pure tuples**: a custom
   role built from existing actions needs no schema change. An optional
-  `RoleCatalogStore` (InMemory or Prisma) tracks role existence + labels only —
-  the engine never reads it.
+  `RoleCatalogStore` (InMemory or Prisma) tracks roles, labels and cached actions.
+  Permission checks and matrix cells use the underlying grants.
 - **Conditions:** time-boxed grants + attribute predicates (`eq ne in nin gt gte
   lt lte`, dot-paths) evaluated against a per-check `context`.
 - **Wildcards:** `everyone("user")` grants to every subject of a type — and

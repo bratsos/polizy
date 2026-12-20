@@ -82,6 +82,8 @@ A custom role then resolves on the **unchanged engine**:
 `user --assignee--> role --cap_<action>--> workspace`, with hierarchy propagation
 carrying a workspace-scoped capability down to its bookings.
 
+The reserved assignee relation and generated capability relations must have distinct, unused names. For example, granting `view_bookings` with the default prefix reserves `cap_view_bookings`. Choosing that name for `assigneeRelation` raises `SchemaError`.
+
 ## 2. Create the AuthSystem
 
 ```ts
@@ -139,8 +141,7 @@ await roles.grantToRole(billing, "edit_bookings");   // tick the cell
 await roles.revokeFromRole(billing, "edit_bookings"); // untick it
 ```
 
-`permissionMatrix(tenant)` builds the whole grid (rows × columns) in a single
-read — the natural backing for the UI:
+`permissionMatrix(tenant)` reads the tenant's capability tuples once. With a catalog, it also looks up roles and labels. A role with access only to a specific booking has an empty column in the workspace matrix.
 
 ```ts
 const matrix = await roles.permissionMatrix({ type: "workspace", id: "acme" });

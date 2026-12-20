@@ -357,7 +357,9 @@ its workspace (or check coarse permissions against the workspace directly).
 `RoleRegistry` methods: `defineRole`, `grantToRole` / `revokeFromRole` (toggle a
 permission), `assignRole` / `unassignRole`, `deleteRole` (cascades caps + members),
 `listRoles`, `getRolePermissions`, `listRoleMembers`, and `permissionMatrix(tenant)`
-(rows × columns in one read — backs an "add role + click-to-toggle" UI).
+(one capability read plus an optional catalog lookup). The matrix shows grants on the tenant. Use `getRolePermissions` for grants across resources.
+
+Registries sharing one catalog instance serialize `assignRole` and `deleteRole` for the same role. If writers use separate catalog instances or processes, coordinate them in the database. A shared table alone does not provide this ordering.
 
 * **Type-safety:** the `grantable` actions stay a compile-time `GrantableAction<S>`
   union; only the role *name* is a runtime string, and roles come back as a branded

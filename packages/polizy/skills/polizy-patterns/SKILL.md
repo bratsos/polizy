@@ -588,7 +588,7 @@ await roles.assignRole({ type: "user", id: "alice" }, editorRole);
 await roles.grantToRole(editorRole, "delete");   // add capability
 await roles.revokeFromRole(editorRole, "delete"); // remove capability
 
-// One read backing an "add role + click a cell to toggle" matrix UI
+// Only grants on this tenant fill matrix cells.
 const matrix = await roles.permissionMatrix(tenant);
 // { permissions: ["edit","view","delete"],
 //   roles: [{ name: "content-editor", label: "Content Editor",
