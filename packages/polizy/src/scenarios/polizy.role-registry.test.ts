@@ -327,3 +327,40 @@ describe("RoleRegistry", () => {
     assert.deepEqual([...opsAB.can].sort(), ["view_finances"]);
   });
 });
+
+it("keeps tenant types containing separators distinct from compound ids", async () => {
+  const scoped = withRoleScaffold(
+    defineSchema({
+      subjectTypes: ["user"],
+      objectTypes: ["a", "a:b"],
+      relations: { viewer: { type: "direct" } },
+      actionToRelations: { read: ["viewer"] },
+    }),
+    { grantable: ["read"] },
+  );
+  const authz = new AuthSystem({
+    schema: scoped,
+    storage: new InMemoryStorageAdapter(),
+  });
+  const roles = new RoleRegistry(authz, scoped, {
+    catalog: new InMemoryRoleCatalog(),
+  });
+  const first = { type: "a", id: "b:c" } as const;
+  const second = { type: "a:b", id: "c" } as const;
+  const a = await roles.defineRole({
+    tenant: first,
+    name: "ops",
+    can: ["read"],
+  });
+  const b = await roles.defineRole({ tenant: second, name: "ops", can: [] });
+  assert.equal(a.id, "a:b:c/ops");
+  assert.notEqual(a.id, b.id);
+  await roles.assignRole(alice, b);
+  assert.equal(
+    await authz.check({ who: alice, onWhat: first, canThey: "read" }),
+    false,
+  );
+  await roles.deleteRole(b);
+  assert.equal((await roles.listRoles(first)).length, 1);
+  assert.deepEqual(await roles.getRolePermissions(a), ["read"]);
+});

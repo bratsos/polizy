@@ -184,8 +184,8 @@ check directly against the workspace object.
 
 ## Multi-tenancy
 
-Role ids are tenant-namespaced (`role:acme/billing_manager` vs
-`role:globex/billing_manager`), so two workspaces can define identically-named
+Role ids are tenant-namespaced (`workspace:acme/billing_manager` vs
+`workspace:globex/billing_manager`), so two workspaces can define identically-named
 roles with completely different permissions, on one shared `AuthSystem`.
 
 :::important[Tenant ID Restrictions]
@@ -193,6 +193,8 @@ roles with completely different permissions, on one shared `AuthSystem`.
 The tenant ID (`id`) must not contain the forward slash (`/`) character. To prevent cross-tenant permission matrix contamination via prefix parsing, `defineRole` and `roleRef` will throw a `SchemaError` if the tenant ID contains a `/`.
 
 :::
+
+Tenant types containing `:` or `/` use a URI-encoded JSON pair for the tenant key. Other types retain the `type:id` format. Use `roleRef` to construct references. Before upgrading a deployment with those type names, audit the old catalog keys, assignments and capabilities. Rebuild affected roles from trusted tenant records. An ambiguous old key cannot establish ownership.
 
 ## Wildcard roles
 
