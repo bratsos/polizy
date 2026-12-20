@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
-import { NotAuthorizedError } from "../errors.ts";
+import { MaxDepthExceededError, NotAuthorizedError } from "../errors.ts";
 import { InMemoryStorageAdapter } from "../polizy.in-memory.storage.ts";
 import { AuthSystem } from "../polizy.ts";
 import type {
@@ -305,4 +305,41 @@ describe("read APIs", () => {
       assert.equal(page.length, 2);
     });
   });
+});
+
+it("signals unseen ancestors past the cap in both reverse paths", async () => {
+  const doc = { type: "document", id: "d" } as const;
+  const folder = { type: "folder", id: "p" } as const;
+  const root = { type: "folder", id: "root" } as const;
+  const who = { type: "user", id: "u" } as const;
+  for (const fields of [true, false]) {
+    const a = new AuthSystem({
+      schema: {
+        ...schema,
+        fieldLevelObjects: fields ? ["document" as const] : [],
+      },
+      storage: new InMemoryStorageAdapter(),
+      defaultCheckDepth: 1,
+    });
+    await a.setParent({ child: doc, parent: folder });
+    await a.setParent({ child: folder, parent: doc });
+    const q = {
+      canThey: "view" as const,
+      onWhat: doc,
+      ofType: "user" as const,
+    };
+    assert.deepEqual(await a.listSubjects(q), []);
+    await a.allow({ who, toBe: "viewer", onWhat: root });
+    await a.setParent({
+      child: folder,
+      parent: root,
+      condition: { validUntil: new Date(0) },
+    });
+    assert.deepEqual(await a.listSubjects(q), []);
+    await a.setParent({ child: folder, parent: root, condition: {} });
+    await assert.rejects(a.listSubjects(q), MaxDepthExceededError);
+    await assert.rejects(a.countSubjects(q), MaxDepthExceededError);
+    await assert.rejects(a.someoneCan(q), MaxDepthExceededError);
+    assert.deepEqual(await a.listSubjects({ ...q, canThey: "delete" }), []);
+  }
 });

@@ -820,26 +820,14 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       const prev = roots.get(k);
       if (!prev || depth < prev.depth) roots.set(k, { subject: s, depth });
     };
-    const frameSeen = new Set<string>();
-    const frameQueue: { obj: Node; act: string; h: number }[] = [];
-    const enqueueFrame = (obj: Node, act: string, h: number) => {
-      if (h > cap) {
-        truncated = true;
-        return;
-      }
-      const k = `${reader.identity(obj)}|${act}`;
-      if (frameSeen.has(k)) return;
-      frameSeen.add(k);
-      frameQueue.push({ obj, act, h });
-    };
-    enqueueFrame(onWhat, canThey as string, 0);
-
-    while (frameQueue.length > 0) {
-      const { obj, act, h } = frameQueue.shift() as {
-        obj: Node;
-        act: string;
-        h: number;
-      };
+    const ancestors = await this.ancestorFrames(
+      onWhat,
+      canThey,
+      context,
+      reader,
+    );
+    truncated = ancestors.truncated;
+    for (const { obj, act, h } of ancestors.frames) {
       const requiredRelations = this.schema.actionToRelations[act];
       if (!requiredRelations || requiredRelations.length === 0) continue;
       const targets = this.targetIdentifiers(obj);
@@ -851,28 +839,6 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           });
           for (const t of holders) {
             if (isConditionValid(t.condition, context)) addRoot(t.subject, h);
-          }
-        }
-      }
-      if (this.hierRels.length > 0 && h < cap) {
-        const parentActions = this.schema.hierarchyPropagation?.[act];
-        if (parentActions && parentActions.length > 0) {
-          for (const target of targets) {
-            for (const hierRelation of this.hierRels) {
-              const links = await reader.findTuples({
-                subject: target as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
-                relation: hierRelation,
-              });
-              for (const link of links) {
-                if (!isConditionValid(link.condition, context)) continue;
-                for (const pa of parentActions) {
-                  enqueueFrame(link.object, pa as string, h + 1);
-                }
-              }
-            }
           }
         }
       }
@@ -974,9 +940,28 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     };
 
     // Objects whose grantees could reach onWhat: onWhat, its base, its ancestors.
-    const objectsToInspect = await this.ancestorsOf(onWhat, context, reader);
+    const { frames, truncated } = await this.ancestorFrames(
+      onWhat,
+      canThey,
+      context,
+      reader,
+    );
+    if (truncated && this.maxDepthBehavior === "throw") {
+      throw new MaxDepthExceededError(
+        `listSubjects exceeded maximum depth (${this.defaultCheckDepth}): the hierarchy is deeper than the cap.`,
+        { type: ofType ?? onWhat.type, id: "*" },
+        canThey as string,
+        onWhat,
+        this.defaultCheckDepth + 1,
+      );
+    }
+    const objectsToInspect = new Map<string, { type: string; id: string }>();
+    for (const { obj } of frames) {
+      for (const target of this.targetIdentifiers(obj))
+        objectsToInspect.set(reader.identity(target), target);
+    }
 
-    for (const obj of objectsToInspect) {
+    for (const obj of objectsToInspect.values()) {
       const holders = await reader.findTuples({
         object: obj as AnyObject<SchemaObjectTypes<S>>,
       });
@@ -2088,42 +2073,53 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }
   }
 
-  /** onWhat, its base, and all hierarchy ancestors (for reverse expansion). */
-  private async ancestorsOf(
+  /** BFS shared by both subject listings. A repeated frame is a cycle or
+   * a longer path, so only a new frame can signal truncation. */
+  private async ancestorFrames(
     onWhat: { type: string; id: string },
+    canThey: TypedAction<S>,
     context: Record<string, unknown> | undefined,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-  ): Promise<{ type: string; id: string }[]> {
-    const seen = new Map<string, { type: string; id: string }>();
-    const queue = [...this.targetIdentifiers(onWhat)];
-    let depth = 0;
-    while (queue.length > 0 && depth <= this.defaultCheckDepth) {
-      const next: { type: string; id: string }[] = [];
-      for (const obj of queue) {
-        const k = reader.identity(obj);
-        if (seen.has(k)) continue;
-        seen.set(k, obj);
-        for (const hierRel of this.hierRels) {
-          for (const link of await reader.findTuples({
-            subject: obj as TupleSubject<
+  ) {
+    type Node = { type: string; id: string };
+    const cap = this.defaultCheckDepth;
+    const frames: { obj: Node; act: string; h: number }[] = [];
+    const seen = new Set<string>();
+    let truncated = false;
+    const enqueue = (obj: Node, act: string, h: number) => {
+      const key = JSON.stringify([reader.identity(obj), act]);
+      if (seen.has(key)) return;
+      if (h > cap) {
+        truncated = true;
+        return;
+      }
+      seen.add(key);
+      frames.push({ obj, act, h });
+    };
+    enqueue(onWhat, canThey as string, 0);
+    for (const { obj, act, h } of frames) {
+      if (h === cap && this.maxDepthBehavior === "deny") continue;
+      if (!this.schema.actionToRelations[act]?.length) continue;
+      const parents = this.schema.hierarchyPropagation?.[act];
+      if (!parents?.length) continue;
+      for (const target of this.targetIdentifiers(obj)) {
+        for (const relation of this.hierRels) {
+          const links = await reader.findTuples({
+            subject: target as TupleSubject<
               SchemaSubjectTypes<S>,
               SchemaObjectTypes<S>
             >,
-            relation: hierRel,
-          })) {
-            if (isConditionValid(link.condition, context)) {
-              next.push(link.object);
-              const base = this.baseObject(link.object);
-              if (base) next.push(base);
-            }
+            relation,
+          });
+          for (const link of links) {
+            if (!isConditionValid(link.condition, context)) continue;
+            for (const parentAction of parents)
+              enqueue(link.object, parentAction as string, h + 1);
           }
         }
       }
-      queue.length = 0;
-      queue.push(...next);
-      depth++;
     }
-    return Array.from(seen.values());
+    return { frames, truncated };
   }
 
   /** Recursively collect subjects that are members of `group` (nested groups). */
