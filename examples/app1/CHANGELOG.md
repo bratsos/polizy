@@ -1,5 +1,12 @@
 # example-app1
 
+## 0.1.9
+
+### Patch Changes
+
+- Updated dependencies [6f5d48d]
+  - polizy@0.8.0
+
 ## 0.1.8
 
 ### Patch Changes
