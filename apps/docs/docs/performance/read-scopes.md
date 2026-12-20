@@ -53,7 +53,9 @@ Inside the callback, the following scope methods share the same reader:
 
 *(Note: `listTuples` is deliberately absent from the read scope interface, as it performs raw storage reads instead of engine-based queries).*
 
-Any subject, object, or relation tuple retrieved by one of these calls is cached in memory. Subsequent calls within the scope will resolve matching relations from this in-memory cache without hitting database storage again.
+Operations in the same scope reuse matching tuple reads. Polizy distinguishes type and ID pairs even when they contain separators. It also keeps different object metadata separate. A check with different context can reuse the tuples and still reach a different decision.
+
+Start a new scope after a write. Caching a final decision by subject and object alone can return stale access after a revocation, a membership change or the end of a grant's time window.
 
 :::important[No Per-Operation Read Options]
 

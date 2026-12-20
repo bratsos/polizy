@@ -11,7 +11,9 @@ polizy follows semantic versioning.
 
 Before `1.0.0`, minor releases (for example, `0.6` to `0.7`) may contain breaking changes. Each breaking change is listed in the changelog and covered by a migration guide, shipped in the npm package under `skills/polizy/migrations/`.
 
-Patch releases fix bugs and do not change the public API.
+Patch releases fix bugs or update documentation without changing the public API.
+
+If you installed `0.8.0`, read the [0.7 to 0.8 migration guide](https://github.com/bratsos/polizy/blob/main/packages/polizy/skills/polizy/migrations/migrate-0.7-to-0.8.md). It first shipped in `0.8.1`. Tenant types containing `:` or `/` require an ownership review of existing roles. See [runtime roles](../guides/runtime-roles.md#multi-tenancy) for details.
 
 ## After 1.0
 

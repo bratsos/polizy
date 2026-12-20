@@ -4,7 +4,7 @@ description: Storage adapter setup for polizy authorization. Use when configurin
 license: MIT
 metadata:
   author: bratsos
-  version: "0.7.0"
+  version: "0.8.1"
   repository: https://github.com/bratsos/polizy
 ---
 
@@ -155,6 +155,8 @@ describe("authorization", () => {
 
 ## Storage Interface
 
+Match `onWhat` against the object when `who` is supplied, even if both identify the same group. With no `who`, it can match either endpoint. The 0.8 [adapter tests](references/CUSTOM-ADAPTERS.md#testing-your-adapter) cover self-links. Preserve malformed restrictions on read so the engine denies them.
+
 All adapters implement the same contract. You can validate any custom adapter using the published contract test suite `polizy/storage-tests`.
 The bundled `InMemoryStorageAdapter` and `PrismaAdapter` are both held to this contract, so they behave identically:
 
@@ -278,9 +280,7 @@ export const authz = new AuthSystem({ storage, schema });
 | Large `listTuples`/`listAccessibleObjects` results | Page with `{ limit, offset }` |
 | Bulk grants | Use `allowMany(grants[])` or `storage.write(tuples[])` |
 
-`check()` is memoized per call (no exponential blow-up on deep/wide group or
-hierarchy graphs; cycles terminate), and `listAccessibleObjects` scales with the
-subject's reachable set rather than scanning the whole tuple table. See
+Use `withReadScope` to share reads across a request. Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields. See
 [PERFORMANCE.md](references/PERFORMANCE.md).
 
 ## Common Issues

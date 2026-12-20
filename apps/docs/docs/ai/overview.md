@@ -26,7 +26,7 @@ Here is the suite of skills included with polizy:
 
 ### Version-Aware Upgrade Router
 
-In addition to the core routing capabilities, the main `polizy` skill bundles a **version-aware upgrade router** in its `migrations/` folder (`node_modules/polizy/skills/polizy/migrations/` once installed). Every published release of polizy includes its complete migration history. This allows an AI agent to safely walk a project step by step from its currently installed version to the newest version (e.g., from `0.2` to `0.3` to `0.4`), resolving schema migrations and API changes without breaking your application.
+The `polizy` skill reads the migration guides in `node_modules/polizy/skills/polizy/migrations/` in release order. If you installed `0.8.0`, the [0.7 to 0.8 guide](https://github.com/bratsos/polizy/blob/main/packages/polizy/skills/polizy/migrations/migrate-0.7-to-0.8.md) is missing from that package. It ships with `0.8.1`. Refresh any [copied skills](./install-skills.md) after updating the package.
 
 ## How It Works
 

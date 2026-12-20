@@ -11,7 +11,7 @@ Building a secure application requires more than just checking permissions at ru
 3. **Debug issues**: Diagnose exactly why a check passed or failed (e.g. tracing which group membership or parent folder inherited the permission).
 4. **Inspect tuples**: Retrieve the raw facts stored in your database.
 
-polizy provides first-class inspection APIs to answer these questions without requiring full-table scans or complex custom queries.
+Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
 
 :::note[How Checks Resolve]
 
@@ -21,7 +21,7 @@ To understand how polizy searches relationship paths to compute these results, r
 
 ## 1. Listing Accessible Objects (`listAccessibleObjects`)
 
-To show a user a list of resources they have permission to interact with, use `listAccessibleObjects`. This scales efficiently with the subject's reachable set and does not perform a full-table scan.
+To show a user a list of resources they have permission to interact with, use `listAccessibleObjects`. Actions with no granting relations are excluded. If a child is linked to `doc1#title`, a grant on `doc1` can make the child appear when the schema enables fields and propagates that action.
 
 ```ts
 const { accessible } = await authz.listAccessibleObjects({
@@ -52,7 +52,9 @@ Output:
 
 ## 2. Listing Authorized Subjects (`listSubjects`)
 
-If you need to know who has access to a particular resource (for example, to display a list of members with access to a document), use `listSubjects`. This performs a "reverse expansion" of permissions.
+If you need to know who has access to a particular resource (for example, to display a list of members with access to a document), use `listSubjects`. The search follows grants and nested memberships. If it reaches a group through a shorter path later, it can still include members within the depth budget, regardless of link order.
+
+With `maxDepthBehavior: "throw"` (the default), `listSubjects`, `countSubjects` and `someoneCan` can raise `MaxDepthExceededError` when a valid parent path leads to a new ancestor beyond the depth limit. A cycle back to an already visited object and action does not count as truncation. In `"deny"` mode, results are limited to paths within the depth budget.
 
 Like `listAccessibleObjects`, `listSubjects` supports stable pagination via `limit` and `offset` parameters, which are applied after a stable, deterministic sort of the matched subjects.
 

@@ -253,7 +253,7 @@ const why = await authz.explain({ who: { type: "user", id: "carol" }, canThey: "
 await authz.listTuples({ subject: { type: "user", id: "alice" } }, { limit: 50, offset: 0 });
 ```
 
-`listAccessibleObjects` scales with the subject's reachable set (no full-table scan).
+Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
 
 ## Consistency & read-after-write
 
@@ -357,7 +357,9 @@ its workspace (or check coarse permissions against the workspace directly).
 `RoleRegistry` methods: `defineRole`, `grantToRole` / `revokeFromRole` (toggle a
 permission), `assignRole` / `unassignRole`, `deleteRole` (cascades caps + members),
 `listRoles`, `getRolePermissions`, `listRoleMembers`, and `permissionMatrix(tenant)`
-(rows × columns in one read — backs an "add role + click-to-toggle" UI).
+(one capability read plus an optional catalog lookup). The matrix shows grants on the tenant. Use `getRolePermissions` for grants across resources.
+
+Registries sharing one catalog instance serialize `assignRole` and `deleteRole` for the same role. If writers use separate catalog instances or processes, coordinate them in the database. A shared table alone does not provide this ordering.
 
 * **Type-safety:** the `grantable` actions stay a compile-time `GrantableAction<S>`
   union; only the role *name* is a runtime string, and roles come back as a branded
@@ -384,6 +386,12 @@ Implement the `StorageAdapter` interface (`write`, `delete`, `findTuples`, `find
 * **Grants-only.** No deny tuples; model exceptions with narrower relations/objects.
 * **Conditions** cover time windows and attribute predicates — not a full policy language.
 * **No consistency tokens (yet).** `consistency: "strong"` pins one operation to a point-in-time snapshot, and `contextualTuples` give read-your-writes — but there are no Zanzibar "zookies"/new-enemy protection *across* operations. That layer is deferred until `polizy` grows caching/replicas that make it meaningful; today reads reflect committed tuples.
+
+## Migrating to 0.8
+
+**Before deploying**, check whether any tenant **type** contains `:` or `/`. Audit affected role ownership and reconcile stored assignments and grants. The Prisma tables stay the same. Custom adapters should also check their deletion filters.
+
+The [0.7 to 0.8 migration guide](packages/polizy/skills/polizy/migrations/migrate-0.7-to-0.8.md) covers these steps, stricter condition checks and listing behavior. It first shipped in 0.8.1 and also applies to 0.8.0.
 
 ## Migrating to 0.7.0
 

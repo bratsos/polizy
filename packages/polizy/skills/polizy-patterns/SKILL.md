@@ -4,7 +4,7 @@ description: Implementation patterns for polizy authorization. Use when implemen
 license: MIT
 metadata:
   author: bratsos
-  version: "0.7.0"
+  version: "0.8.1"
   repository: https://github.com/bratsos/polizy
 ---
 
@@ -432,6 +432,8 @@ Operators: `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`. `attribute`
 supports dot-paths (`"user.tier"`). Combine with `validSince`/`validUntil` — all
 predicates AND the time window must pass.
 
+Every segment of a context path must be an own property. A missing value denies access even for `ne` and `nin`. For `ne`, the two values must have the same JSON scalar type. For `nin`, every entry must be a JSON scalar and a nonempty list must contain at least one entry of the context value's type. An empty exclusion list accepts any present JSON scalar.
+
 ---
 
 ## Pattern 11: Batch Checks for List Endpoints
@@ -588,7 +590,7 @@ await roles.assignRole({ type: "user", id: "alice" }, editorRole);
 await roles.grantToRole(editorRole, "delete");   // add capability
 await roles.revokeFromRole(editorRole, "delete"); // remove capability
 
-// One read backing an "add role + click a cell to toggle" matrix UI
+// Only grants on this tenant fill matrix cells.
 const matrix = await roles.permissionMatrix(tenant);
 // { permissions: ["edit","view","delete"],
 //   roles: [{ name: "content-editor", label: "Content Editor",

@@ -111,7 +111,7 @@ polizy includes built-in safety features to prevent accidental security issues.
 
 ### Write Validation
 
-Field identifiers are validated at the time you write them. If you try to write an invalid field identifier, polizy will throw an error immediately:
+For field-enabled types, writes validate both endpoints. A malformed ID such as `#title` or `doc1#` raises `SchemaError` even when it appears as a member or child. `allowMany` validates the whole batch before writing any grant.
 
 - **Empty Base Object ID**: Creating a tuple with `{ type: "document", id: "#field" }` will throw.
 - **Empty Field ID**: Creating a tuple with `{ type: "document", id: "doc1#" }` will throw.

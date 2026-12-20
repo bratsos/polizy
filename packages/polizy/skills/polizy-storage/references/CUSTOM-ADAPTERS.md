@@ -177,11 +177,11 @@ interface AttributePredicate {
 }
 ```
 
-> **Persist the whole `condition`, revive `Date`s on read.** If you serialize
-> `condition` to JSON (most stores do), `validSince`/`validUntil` come back as
-> strings. You MUST convert them back to `Date` when reading — the engine's
-> condition logic expects `Date`, and passing strings makes time-based grants
-> throw (this was the 0.2.x and earlier Prisma bug). Preserve `attributes` verbatim.
+> **Round-trip the entire condition.** Restore valid timestamps as `Date` values and keep `attributes` intact. A missing condition means an unconditional grant. A malformed restriction must still deny access after decoding. For example, converting a stored `validUntil: null` to an absent field would remove a restriction. The bundled Prisma adapter returns an invalid date for malformed restrictions so the engine rejects the tuple.
+
+## Choosing storage keys
+
+Keep each identity component separate. For string keys, encode an array of the fields that define the tuple. For relational stores, use a composite unique constraint. When changing an existing encoding, migrate stored keys and secondary indexes together. Resolve previously ambiguous keys against trusted records.
 
 ## Minimal Implementation
 
@@ -192,7 +192,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
   private tuples: Map<string, StoredTuple<any, any>> = new Map();
 
   private getTupleKey(tuple: InputTuple<any, any>): string {
-    return `${tuple.subject.type}:${tuple.subject.id}|${tuple.relation}|${tuple.object.type}:${tuple.object.id}`;
+    return JSON.stringify([tuple.subject.type, tuple.subject.id, tuple.relation, tuple.object.type, tuple.object.id]);
   }
 
   async write(tuples: InputTuple<any, any>[]): Promise<StoredTuple<any, any>[]> {
@@ -274,7 +274,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
         tuple.relation === relation &&
         (!options?.subjectType || tuple.subject.type === options.subjectType)
       ) {
-        const key = `${tuple.subject.type}:${tuple.subject.id}`;
+        const key = JSON.stringify([tuple.subject.type, tuple.subject.id]);
         if (!seen.has(key)) {
           subjects.push(tuple.subject);
           seen.add(key);
@@ -301,7 +301,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
         tuple.relation === relation &&
         (!options?.objectType || tuple.object.type === options.objectType)
       ) {
-        const key = `${tuple.object.type}:${tuple.object.id}`;
+        const key = JSON.stringify([tuple.object.type, tuple.object.id]);
         if (!seen.has(key)) {
           objects.push(tuple.object);
           seen.add(key);
@@ -446,7 +446,7 @@ export class MongoStorageAdapter implements StorageAdapter<any, any> {
 
     for (const tuple of tuples) {
       const doc = this.tupleToDocument(tuple);
-      const id = `${doc.subjectType}:${doc.subjectId}|${doc.relation}|${doc.objectType}:${doc.objectId}`;
+      const id = JSON.stringify([doc.subjectType, doc.subjectId, doc.relation, doc.objectType, doc.objectId]);
 
       // Idempotent upsert keyed on the triple. Only $set the condition when the
       // input provides one, so re-grants without a `when` keep the old one.
@@ -585,15 +585,15 @@ export class RedisStorageAdapter implements StorageAdapter<any, any> {
   }
 
   private getTupleKey(tuple: InputTuple<any, any>): string {
-    return `${this.prefix}tuple:${tuple.subject.type}:${tuple.subject.id}|${tuple.relation}|${tuple.object.type}:${tuple.object.id}`;
+    return this.prefix + JSON.stringify(["tuple", tuple.subject.type, tuple.subject.id, tuple.relation, tuple.object.type, tuple.object.id]);
   }
 
   private getSubjectKey(subject: { type: string; id: string }): string {
-    return `${this.prefix}subject:${subject.type}:${subject.id}`;
+    return this.prefix + JSON.stringify(["subject", subject.type, subject.id]);
   }
 
   private getObjectKey(object: { type: string; id: string }): string {
-    return `${this.prefix}object:${object.type}:${object.id}`;
+    return this.prefix + JSON.stringify(["object", object.type, object.id]);
   }
 
   async write(tuples: InputTuple<any, any>[]): Promise<StoredTuple<any, any>[]> {
@@ -627,14 +627,19 @@ export class RedisStorageAdapter implements StorageAdapter<any, any> {
   }): Promise<number> {
     if (!filter.who && !filter.was && !filter.onWhat) return 0;
 
-    // Find matching tuples first. NOTE: a complete implementation must also
-    // honor the subject-position arm of `onWhat` (object==onWhat OR
-    // (!who AND subject==onWhat)) — index by object AND subject and union the matches.
-    const tuples = await this.findTuples({
+    // Without a subject filter, match either endpoint and count self-links once.
+    const rows = await this.findTuples({
       subject: filter.who,
       relation: filter.was,
       object: filter.onWhat,
     });
+    if (filter.onWhat && !filter.who) {
+      rows.push(...await this.findTuples({
+        subject: filter.onWhat,
+        relation: filter.was,
+      }));
+    }
+    const tuples = [...new Map(rows.map(t => [this.getTupleKey(t), t] as const)).values()];
 
     if (tuples.length === 0) return 0;
 
@@ -667,13 +672,15 @@ To run the suite against your custom adapter:
 import { defineStorageAdapterTestSuite } from "polizy/storage-tests";
 import { MyStorageAdapter } from "./my-adapter";
 
-defineStorageAdapterTestSuite({
+defineStorageAdapterTestSuite("MyStorageAdapter", {
   getAdapter: async () => new MyStorageAdapter(),
   cleanup: async () => {
     // optional cleanup/teardown logic (e.g. flushing DB tables)
   },
 });
 ```
+
+The 0.8 suite also checks targeted self-link removal. With `g → other` stored, removing `g → g` deletes zero rows. After adding `g → g`, the same removal deletes one row and preserves `g → other`.
 
 In 0.7.0, the shared suite added 6 contract tests (custom adapters that passed 0.6's suite may fail these):
 
@@ -693,7 +700,6 @@ In 0.7.0, the shared suite added 6 contract tests (custom adapters that passed 0
 3. **Create proper indexes** - Subject and object lookups are hot paths.
 4. **Always de-duplicate** - `findSubjects`/`findObjects` must return distinct
    results; there is no `distinct` flag.
-5. **Revive `Date`s** - Convert `validSince`/`validUntil` back from strings on
-   read, or time-based grants will throw.
+5. **Restore dates** on read and preserve invalid restrictions so the engine denies the tuple.
 6. **Support pagination** - Apply `{ limit, offset }` in a stable order.
 7. **Test against the contract** - Mirror the bundled shared test suite.

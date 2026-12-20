@@ -25,6 +25,10 @@ For a task-oriented guide on how to configure your schema, see [Defining a Schem
 
 ---
 
+Only explicitly declared names count. A JavaScript property such as `constructor` is valid only if declared in the schema. `defineSchema` rejects references to missing relations or actions. Checks deny unknown actions, and writes reject unknown relations.
+
+An empty array in `actionToRelations` disables that action, including inheritance. An empty or omitted entry in `hierarchyPropagation` disables only inheritance. Direct grants can still apply if the action has granting relations.
+
 ## Relation Types
 
 | Type | Semantics | Example |
