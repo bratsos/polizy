@@ -195,6 +195,22 @@ describe("RoleRegistry", () => {
     assert.deepEqual(await roles.listRoles(W), []);
   });
 
+  it("shows only tenant grants even when the only remaining cap is on a resource", async () => {
+    const booking = { type: "booking", id: "b1" } as const;
+    const role = await roles.defineRole({
+      tenant: W,
+      name: "ops",
+      can: ["view_bookings"],
+      on: booking,
+    });
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, []);
+    await roles.grantToRole(role, "edit_bookings");
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, ["edit_bookings"]);
+    await roles.revokeFromRole(role, "edit_bookings");
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, []);
+    assert.deepEqual(await roles.getRolePermissions(role), ["view_bookings"]);
+  });
+
   it("listRoles / permissionMatrix back the UI grid", async () => {
     await roles.defineRole({
       tenant: W,

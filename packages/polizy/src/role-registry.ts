@@ -433,7 +433,9 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
       for (const rec of await this.catalog.list(this.tenantKey(tenant))) {
         const id = this.roleRef(tenant, rec.key).id;
         const fromTuples = byRoleId.get(id);
-        const can = (fromTuples ?? new Set(rec.actions)) as Set<
+        // The catalog caches actions across every resource. Only tuples on
+        // this tenant can fill a matrix cell.
+        const can = (fromTuples ?? new Set<string>()) as Set<
           GrantableAction<S>
         >;
         roleMap.set(rec.key, { name: rec.key, label: rec.label, can });
