@@ -80,14 +80,33 @@ type InteractiveTransaction = <R>(
  * `Date` so the engine's condition logic receives the contract it expects.
  */
 function reviveCondition(raw: unknown): Condition | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
+  if (raw == null) return undefined;
+  // Only a missing column means no condition. A corrupt constraint must
+  // survive decoding as an invalid condition so the engine denies the row.
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { validUntil: new Date(Number.NaN) };
+  }
   const c = raw as Record<string, unknown>;
   const out: Condition = {};
-  if (c.validSince != null) out.validSince = new Date(c.validSince as string);
-  if (c.validUntil != null) out.validUntil = new Date(c.validUntil as string);
-  if (Array.isArray(c.attributes))
+  for (const field of ["validSince", "validUntil"] as const) {
+    const value = c[field];
+    if (value !== undefined) {
+      out[field] =
+        value instanceof Date
+          ? value
+          : new Date(
+              typeof value === "string" || typeof value === "number"
+                ? value
+                : Number.NaN,
+            );
+    }
+  }
+  if (c.attributes !== undefined) {
+    if (!Array.isArray(c.attributes))
+      return { validUntil: new Date(Number.NaN) };
     out.attributes = c.attributes as Condition["attributes"];
-  return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return out;
 }
 
 function mapPrismaTupleToStoredTuple<
@@ -295,13 +314,6 @@ export function PrismaAdapter<
         return 0;
       }
 
-      // Mirror the in-memory contract exactly:
-      //   (who?  subject == who) AND
-      //   (was?  relation == was) AND
-      //   (onWhat?  object == onWhat OR subject == onWhat)
-      // Because `who` is AND-ed at the top level, the subject-position arm can
-      // only match when who === onWhat, so an explicit `who` never causes the
-      // over-deletion the previous OR-spread did.
       const where: any = {};
       if (filter.who) {
         where.subjectType = filter.who.type;
@@ -310,7 +322,10 @@ export function PrismaAdapter<
       if (filter.was) {
         where.relation = filter.was;
       }
-      if (filter.onWhat) {
+      if (filter.onWhat && filter.who) {
+        where.objectType = filter.onWhat.type;
+        where.objectId = filter.onWhat.id;
+      } else if (filter.onWhat) {
         where.OR = [
           { objectType: filter.onWhat.type, objectId: filter.onWhat.id },
           { subjectType: filter.onWhat.type, subjectId: filter.onWhat.id },
@@ -541,8 +556,12 @@ function prisma8Adapter<S extends SubjectType, O extends ObjectType>(
         base.subjectId = who.id;
       }
       if (was) base.relation = was;
+      if (who && onWhat) {
+        base.objectType = onWhat.type;
+        base.objectId = onWhat.id;
+      }
       const matching = ormModel(client, "PolizyTuple").where(base);
-      if (!onWhat) return matching.deleteAndCount();
+      if (!onWhat || who) return matching.deleteAndCount();
       // One statement: `onWhat` matches the object OR the subject position.
       // The combinators come from the callback, so polizy imports no Prisma.
       return matching

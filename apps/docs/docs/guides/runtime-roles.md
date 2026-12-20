@@ -184,8 +184,8 @@ check directly against the workspace object.
 
 ## Multi-tenancy
 
-Role ids are tenant-namespaced (`role:acme/billing_manager` vs
-`role:globex/billing_manager`), so two workspaces can define identically-named
+Role ids are tenant-namespaced (`workspace:acme/billing_manager` vs
+`workspace:globex/billing_manager`), so two workspaces can define identically-named
 roles with completely different permissions, on one shared `AuthSystem`.
 
 :::important[Tenant ID Restrictions]
@@ -193,6 +193,8 @@ roles with completely different permissions, on one shared `AuthSystem`.
 The tenant ID (`id`) must not contain the forward slash (`/`) character. To prevent cross-tenant permission matrix contamination via prefix parsing, `defineRole` and `roleRef` will throw a `SchemaError` if the tenant ID contains a `/`.
 
 :::
+
+Tenant types containing `:` or `/` use a URI-encoded JSON pair for the tenant key. Other types retain the `type:id` format. Use `roleRef` to construct references. Before upgrading a deployment with those type names, audit the old catalog keys, assignments and capabilities. Rebuild affected roles from trusted tenant records. An ambiguous old key cannot establish ownership.
 
 ## Wildcard roles
 
@@ -203,6 +205,10 @@ import { everyone } from "polizy";
 
 await roles.assignRole(everyone("user"), guideRole); // everyone is a Guide
 ```
+
+## Concurrent membership changes
+
+Registries sharing a catalog instance serialize `assignRole` and `deleteRole` for the same role. Deletion waits for an earlier assignment, and a later assignment sees the missing catalog entry. For separate catalog instances, independent transactions or other processes, coordinate these operations in your database with a shared lock or serializable transaction and retry conflicts.
 
 ## Persisting the catalog
 

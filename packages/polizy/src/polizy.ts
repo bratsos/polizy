@@ -42,10 +42,11 @@ import { PUBLIC_ID } from "./types.ts";
 const noopLogger: Logger = { warn: () => {}, error: () => {} };
 
 const cacheKey = (
+  reader: Pick<Reader<string, string>, "identity">,
   s: { type: string; id: string },
   r: string,
   o: { type: string; id: string },
-): string => `${s.type}:${s.id}|${r}|${o.type}:${o.id}`;
+): string => JSON.stringify([reader.identity(s), r, reader.identity(o)]);
 
 const objKey = (o: { type: string; id: string }): string => `${o.type}:${o.id}`;
 
@@ -275,7 +276,18 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       SchemaSubjectTypes<S>,
       SchemaObjectTypes<S>
     >;
-    this.schema = config.schema;
+    // Index only declared names, even for actions like "constructor".
+    this.schema = {
+      ...config.schema,
+      actionToRelations: Object.assign(
+        Object.create(null),
+        config.schema.actionToRelations,
+      ),
+      hierarchyPropagation: Object.assign(
+        Object.create(null),
+        config.schema.hierarchyPropagation,
+      ),
+    };
     this.defaultCheckDepth = config.defaultCheckDepth ?? 20;
     this.maxDepthBehavior = config.maxDepthBehavior ?? "throw";
     this.logger = config.logger ?? noopLogger;
@@ -341,6 +353,8 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       readonly string[]
     >;
     for (const [childAction, parentActions] of Object.entries(prop)) {
+      // The forward resolver stops at an action with no granting relations.
+      if (!this.schema.actionToRelations[childAction]?.length) continue;
       for (const pa of parentActions) {
         const list = inverseProp.get(pa);
         if (list) list.push(childAction);
@@ -813,30 +827,18 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // --- Phases 1+2: hierarchy frames → direct/wildcard holder roots (min h). ---
     const roots = new Map<string, { subject: Node; depth: number }>();
     const addRoot = (s: Node, depth: number) => {
-      const k = objKey(s);
+      const k = reader.identity(s);
       const prev = roots.get(k);
       if (!prev || depth < prev.depth) roots.set(k, { subject: s, depth });
     };
-    const frameSeen = new Set<string>();
-    const frameQueue: { obj: Node; act: string; h: number }[] = [];
-    const enqueueFrame = (obj: Node, act: string, h: number) => {
-      if (h > cap) {
-        truncated = true;
-        return;
-      }
-      const k = `${objKey(obj)}|${act}`;
-      if (frameSeen.has(k)) return;
-      frameSeen.add(k);
-      frameQueue.push({ obj, act, h });
-    };
-    enqueueFrame(onWhat, canThey as string, 0);
-
-    while (frameQueue.length > 0) {
-      const { obj, act, h } = frameQueue.shift() as {
-        obj: Node;
-        act: string;
-        h: number;
-      };
+    const ancestors = await this.ancestorFrames(
+      onWhat,
+      canThey,
+      context,
+      reader,
+    );
+    truncated = ancestors.truncated;
+    for (const { obj, act, h } of ancestors.frames) {
       const requiredRelations = this.schema.actionToRelations[act];
       if (!requiredRelations || requiredRelations.length === 0) continue;
       const targets = this.targetIdentifiers(obj);
@@ -851,28 +853,6 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           }
         }
       }
-      if (this.hierRels.length > 0 && h < cap) {
-        const parentActions = this.schema.hierarchyPropagation?.[act];
-        if (parentActions && parentActions.length > 0) {
-          for (const target of targets) {
-            for (const hierRelation of this.hierRels) {
-              const links = await reader.findTuples({
-                subject: target as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
-                relation: hierRelation,
-              });
-              for (const link of links) {
-                if (!isConditionValid(link.condition, context)) continue;
-                for (const pa of parentActions) {
-                  enqueueFrame(link.object, pa as string, h + 1);
-                }
-              }
-            }
-          }
-        }
-      }
     }
 
     // --- Phase 3: reverse-membership BFS by combined depth (bucket queue). ---
@@ -884,7 +864,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         truncated = true;
         return;
       }
-      const k = objKey(s);
+      const k = reader.identity(s);
       const prev = depthOf.get(k);
       if (prev === undefined || depth < prev) {
         depthOf.set(k, depth);
@@ -895,7 +875,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
     for (let d = 0; d <= cap; d++) {
       for (const principal of buckets[d] ?? []) {
-        const k = objKey(principal);
+        const k = reader.identity(principal);
         if (depthOf.get(k) !== d) continue; // superseded by a shorter path
         if (authorized.has(k)) continue;
         authorized.set(k, principal);
@@ -967,13 +947,32 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const { canThey, onWhat, ofType, context } = args;
     const candidates = new Map<string, Subject<SchemaSubjectTypes<S>>>();
     const addCandidate = (s: { type: string; id: string }) => {
-      candidates.set(objKey(s), s as Subject<SchemaSubjectTypes<S>>);
+      candidates.set(reader.identity(s), s as Subject<SchemaSubjectTypes<S>>);
     };
 
     // Objects whose grantees could reach onWhat: onWhat, its base, its ancestors.
-    const objectsToInspect = await this.ancestorsOf(onWhat, context, reader);
+    const { frames, truncated } = await this.ancestorFrames(
+      onWhat,
+      canThey,
+      context,
+      reader,
+    );
+    if (truncated && this.maxDepthBehavior === "throw") {
+      throw new MaxDepthExceededError(
+        `listSubjects exceeded maximum depth (${this.defaultCheckDepth}): the hierarchy is deeper than the cap.`,
+        { type: ofType ?? onWhat.type, id: "*" },
+        canThey as string,
+        onWhat,
+        this.defaultCheckDepth + 1,
+      );
+    }
+    const objectsToInspect = new Map<string, { type: string; id: string }>();
+    for (const { obj } of frames) {
+      for (const target of this.targetIdentifiers(obj))
+        objectsToInspect.set(reader.identity(target), target);
+    }
 
-    for (const obj of objectsToInspect) {
+    for (const obj of objectsToInspect.values()) {
       const holders = await reader.findTuples({
         object: obj as AnyObject<SchemaObjectTypes<S>>,
       });
@@ -982,7 +981,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         await this.collectGroupMembers(
           tuple.subject,
           addCandidate,
-          new Set(),
+          new Map(),
           0,
           reader,
         );
@@ -1116,7 +1115,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         if (gd > cap) truncated = true;
         return;
       }
-      const k = objKey(p);
+      const k = reader.identity(p);
       const prev = cDepth.get(k);
       if (prev === undefined || gd < prev) {
         cDepth.set(k, gd);
@@ -1128,7 +1127,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       addPrincipal({ type: who.type, id: PUBLIC_ID }, 0);
     for (let gd = 0; gd <= maxDepth; gd++) {
       for (const p of cBuckets[gd] ?? []) {
-        const k = objKey(p);
+        const k = reader.identity(p);
         if (cDepth.get(k) !== gd) continue;
         if (closure.has(k)) continue;
         closure.set(k, { principal: p, gd });
@@ -1179,7 +1178,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         truncated = true;
         return;
       }
-      const ok = objKey(obj);
+      const ok = reader.identity(obj);
       objNode.set(ok, obj);
       let m = objActionDepth.get(ok);
       if (!m) {
@@ -1312,9 +1311,9 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
     const potential = new Map<string, TypedObject<S>>();
     const addPotential = (obj: { type: string; id: string }) => {
-      potential.set(objKey(obj), obj as TypedObject<S>);
+      potential.set(reader.identity(obj), obj as TypedObject<S>);
       const base = this.baseObject(obj);
-      if (base) potential.set(objKey(base), base as TypedObject<S>);
+      if (base) potential.set(reader.identity(base), base as TypedObject<S>);
     };
 
     // 1. Objects the subject has a direct relationship to — including wildcard
@@ -1376,13 +1375,29 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // 3. Descend the hierarchy from accessible objects to their descendants.
     //    Each descendant is verified with check() below, so an over-inclusive
     //    candidate set is harmless. No full-table scan is performed.
-    const queue: TypedObject<S>[] = Array.from(potential.values());
-    const walkedParents = new Set<string>();
-    while (queue.length > 0) {
-      const parent = queue.shift() as TypedObject<S>;
-      const pk = objKey(parent);
-      if (walkedParents.has(pk)) continue;
-      walkedParents.add(pk);
+    // Iterating a Map also visits new keys appended during the traversal.
+    // Every distinct candidate (including a newly discovered base) runs once.
+    let fieldChildren: Map<string, TypedObject<S>[]> | undefined;
+    for (const parent of potential.values()) {
+      if (isFieldType(this.schema, parent.type)) {
+        // A point lookup on p cannot see a child linked to p#field. There
+        // is no field prefix filter, so index those links once per operation.
+        if (!fieldChildren) {
+          fieldChildren = new Map();
+          for (const relation of this.hierRels) {
+            for (const link of await reader.findTuples({ relation })) {
+              const base = this.baseObject(link.object);
+              if (!base || !isConditionValid(link.condition, context)) continue;
+              const key = reader.identity(base);
+              const children = fieldChildren.get(key) ?? [];
+              children.push(link.subject as TypedObject<S>);
+              fieldChildren.set(key, children);
+            }
+          }
+        }
+        for (const child of fieldChildren.get(reader.identity(parent)) ?? [])
+          addPotential(child);
+      }
       for (const hierRel of this.hierRels) {
         const childLinks = await reader.findTuples({
           relation: hierRel,
@@ -1390,11 +1405,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         });
         for (const link of childLinks) {
           if (!isConditionValid(link.condition, context)) continue;
-          const child = link.subject as TypedObject<S>;
-          if (!potential.has(objKey(child))) {
-            addPotential(child);
-            queue.push(child);
-          }
+          addPotential(link.subject);
         }
       }
     }
@@ -1419,7 +1430,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
             isConditionValid(l.condition, context),
           );
           if (valid) {
-            childToParentMap.set(objKey(obj), valid.object as TypedObject<S>);
+            childToParentMap.set(
+              reader.identity(obj),
+              valid.object as TypedObject<S>,
+            );
             break;
           }
         }
@@ -1461,7 +1475,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           accessible.push({
             object: obj,
             actions: allowed,
-            parent: childToParentMap.get(objKey(obj)),
+            parent: childToParentMap.get(reader.identity(obj)),
           });
         }),
     );
@@ -1483,11 +1497,12 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       "id"
     > & { relation: TypedRelation<S> },
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>> {
-    if (!this.schema.relations[tuple.relation]) {
+    if (!Object.hasOwn(this.schema.relations, tuple.relation)) {
       throw new SchemaError(
         `Relation '${String(tuple.relation)}' is not defined in the schema.`,
       );
     }
+    this.validateFieldId(tuple.subject);
     this.validateFieldId(tuple.object);
     const results = await this.storage.write([
       tuple as InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
@@ -1528,11 +1543,12 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }>,
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[]> {
     for (const g of grants) {
-      if (!this.schema.relations[g.toBe]) {
+      if (!Object.hasOwn(this.schema.relations, g.toBe)) {
         throw new SchemaError(
           `Relation '${String(g.toBe)}' is not defined in the schema.`,
         );
       }
+      this.validateFieldId(g.who);
       this.validateFieldId(g.onWhat);
     }
     const inputs = grants.map((g) => ({
@@ -1661,7 +1677,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     context: Record<string, unknown> | undefined,
     state: ResolveState<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<ResolveOutcome> {
-    const key = cacheKey(who, action as string, onWhat);
+    const key = cacheKey(state.reader, who, action as string, onWhat);
 
     if (state.resolved.has(key)) {
       return { value: state.resolved.get(key) as boolean, stable: true };
@@ -1865,7 +1881,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     noPath: Set<string>,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<{ via: ExplainNode | null; stable: boolean }> {
-    const key = cacheKey(who, action as string, onWhat);
+    const key = cacheKey(reader, who, action as string, onWhat);
     // Stable negative memo: keys proven to have NO granting path (fully
     // explored, not cut short by a cycle or the depth cap) short-circuit, so a
     // shared subproblem isn't re-walked once per path. Without it, explain walks
@@ -2070,56 +2086,69 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }
   }
 
-  /** onWhat, its base, and all hierarchy ancestors (for reverse expansion). */
-  private async ancestorsOf(
+  /** BFS shared by both subject listings. A repeated frame is a cycle or
+   * a longer path, so only a new frame can signal truncation. */
+  private async ancestorFrames(
     onWhat: { type: string; id: string },
+    canThey: TypedAction<S>,
     context: Record<string, unknown> | undefined,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-  ): Promise<{ type: string; id: string }[]> {
-    const seen = new Map<string, { type: string; id: string }>();
-    const queue = [...this.targetIdentifiers(onWhat)];
-    let depth = 0;
-    while (queue.length > 0 && depth <= this.defaultCheckDepth) {
-      const next: { type: string; id: string }[] = [];
-      for (const obj of queue) {
-        const k = objKey(obj);
-        if (seen.has(k)) continue;
-        seen.set(k, obj);
-        for (const hierRel of this.hierRels) {
-          for (const link of await reader.findTuples({
-            subject: obj as TupleSubject<
+  ) {
+    type Node = { type: string; id: string };
+    const cap = this.defaultCheckDepth;
+    const frames: { obj: Node; act: string; h: number }[] = [];
+    const seen = new Set<string>();
+    let truncated = false;
+    const enqueue = (obj: Node, act: string, h: number) => {
+      const key = JSON.stringify([reader.identity(obj), act]);
+      if (seen.has(key)) return;
+      if (h > cap) {
+        truncated = true;
+        return;
+      }
+      seen.add(key);
+      frames.push({ obj, act, h });
+    };
+    enqueue(onWhat, canThey as string, 0);
+    for (const { obj, act, h } of frames) {
+      if (h === cap && this.maxDepthBehavior === "deny") continue;
+      if (!this.schema.actionToRelations[act]?.length) continue;
+      const parents = this.schema.hierarchyPropagation?.[act];
+      if (!parents?.length) continue;
+      for (const target of this.targetIdentifiers(obj)) {
+        for (const relation of this.hierRels) {
+          const links = await reader.findTuples({
+            subject: target as TupleSubject<
               SchemaSubjectTypes<S>,
               SchemaObjectTypes<S>
             >,
-            relation: hierRel,
-          })) {
-            if (isConditionValid(link.condition, context)) {
-              next.push(link.object);
-              const base = this.baseObject(link.object);
-              if (base) next.push(base);
-            }
+            relation,
+          });
+          for (const link of links) {
+            if (!isConditionValid(link.condition, context)) continue;
+            for (const parentAction of parents)
+              enqueue(link.object, parentAction as string, h + 1);
           }
         }
       }
-      queue.length = 0;
-      queue.push(...next);
-      depth++;
     }
-    return Array.from(seen.values());
+    return { frames, truncated };
   }
 
   /** Recursively collect subjects that are members of `group` (nested groups). */
   private async collectGroupMembers(
     group: { type: string; id: string },
     add: (s: { type: string; id: string }) => void,
-    seen: Set<string>,
+    seen: Map<string, number>,
     depth: number,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<void> {
     if (depth > this.defaultCheckDepth) return;
-    const k = objKey(group);
-    if (seen.has(k)) return;
-    seen.add(k);
+    const k = reader.identity(group);
+    // A shorter route leaves more budget for nested members.
+    const prior = seen.get(k);
+    if (prior !== undefined && prior <= depth) return;
+    seen.set(k, depth);
     if (group.id === PUBLIC_ID) {
       // A wildcard `{type, "*"}` matches every concrete group of that type, so
       // members of ALL groups of this type inherit. Over-inclusion is harmless
@@ -2161,7 +2190,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     context?: Record<string, unknown>,
   ): Promise<AnyObject<SchemaObjectTypes<S>>[]> {
     if (maxDepth <= 0) return [];
-    const subjectKey = objKey(subject);
+    const subjectKey = reader.identity(subject);
     if (visitedGroups.has(subjectKey)) return [];
     visitedGroups.add(subjectKey);
 
@@ -2190,7 +2219,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       for (const tuple of [...memberships, ...wildMemberships]) {
         if (!isConditionValid(tuple.condition, context)) continue;
         const group = tuple.object as AnyObject<SchemaObjectTypes<S>>;
-        const gk = objKey(group);
+        const gk = reader.identity(group);
         if (!seen.has(gk)) {
           seen.add(gk);
           all.push(group);
@@ -2203,7 +2232,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           context,
         );
         for (const pg of parents) {
-          const pk = objKey(pg);
+          const pk = reader.identity(pg);
           if (!seen.has(pk)) {
             seen.add(pk);
             all.push(pg);

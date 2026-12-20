@@ -142,6 +142,37 @@ describe("RoleRegistry", () => {
     assert.deepEqual(members, ["user:alice", "user:bob"]);
   });
 
+  it("serializes assignment and deletion across registries sharing a catalog", async () => {
+    const catalog = new InMemoryRoleCatalog();
+    const writer = new RoleRegistry(authz, schema, { catalog });
+    const remover = new RoleRegistry(authz, schema, { catalog });
+    const args = { tenant: W, name: "ops", can: ["view_bookings"] as const };
+    const role = await writer.defineRole(args);
+    const read = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const get = catalog.get.bind(catalog);
+    catalog.get = async (tenant, key) => {
+      const record = await get(tenant, key);
+      read.resolve();
+      await resume.promise;
+      return record;
+    };
+    const assignment = writer.assignRole(alice, role);
+    await read.promise;
+    const deletion = remover.deleteRole(role);
+    await new Promise((resolve) => setImmediate(resolve));
+    resume.resolve();
+    await assignment;
+    assert.deepEqual(await deletion, { caps: 1, members: 1 });
+    await assert.rejects(writer.assignRole(alice, role), SchemaError);
+    await writer.defineRole(args);
+    assert.deepEqual(await writer.listRoleMembers(role), []);
+    assert.equal(
+      await authz.check({ who: alice, onWhat: W, canThey: "view_bookings" }),
+      false,
+    );
+  });
+
   it("deleteRole cascades caps and memberships", async () => {
     const ops = await roles.defineRole({
       tenant: W,
@@ -162,6 +193,22 @@ describe("RoleRegistry", () => {
       false,
     );
     assert.deepEqual(await roles.listRoles(W), []);
+  });
+
+  it("shows only tenant grants even when the only remaining cap is on a resource", async () => {
+    const booking = { type: "booking", id: "b1" } as const;
+    const role = await roles.defineRole({
+      tenant: W,
+      name: "ops",
+      can: ["view_bookings"],
+      on: booking,
+    });
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, []);
+    await roles.grantToRole(role, "edit_bookings");
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, ["edit_bookings"]);
+    await roles.revokeFromRole(role, "edit_bookings");
+    assert.deepEqual((await roles.listRoles(W))[0]?.can, []);
+    assert.deepEqual(await roles.getRolePermissions(role), ["view_bookings"]);
   });
 
   it("listRoles / permissionMatrix back the UI grid", async () => {
@@ -326,4 +373,41 @@ describe("RoleRegistry", () => {
     assert.deepEqual([...opsA.can].sort(), ["view_bookings"]);
     assert.deepEqual([...opsAB.can].sort(), ["view_finances"]);
   });
+});
+
+it("keeps tenant types containing separators distinct from compound ids", async () => {
+  const scoped = withRoleScaffold(
+    defineSchema({
+      subjectTypes: ["user"],
+      objectTypes: ["a", "a:b"],
+      relations: { viewer: { type: "direct" } },
+      actionToRelations: { read: ["viewer"] },
+    }),
+    { grantable: ["read"] },
+  );
+  const authz = new AuthSystem({
+    schema: scoped,
+    storage: new InMemoryStorageAdapter(),
+  });
+  const roles = new RoleRegistry(authz, scoped, {
+    catalog: new InMemoryRoleCatalog(),
+  });
+  const first = { type: "a", id: "b:c" } as const;
+  const second = { type: "a:b", id: "c" } as const;
+  const a = await roles.defineRole({
+    tenant: first,
+    name: "ops",
+    can: ["read"],
+  });
+  const b = await roles.defineRole({ tenant: second, name: "ops", can: [] });
+  assert.equal(a.id, "a:b:c/ops");
+  assert.notEqual(a.id, b.id);
+  await roles.assignRole(alice, b);
+  assert.equal(
+    await authz.check({ who: alice, onWhat: first, canThey: "read" }),
+    false,
+  );
+  await roles.deleteRole(b);
+  assert.equal((await roles.listRoles(first)).length, 1);
+  assert.deepEqual(await roles.getRolePermissions(a), ["read"]);
 });

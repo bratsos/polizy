@@ -286,7 +286,8 @@ export class InMemoryStorageAdapter<
       if (filter.was && tuple.relation !== filter.was) continue;
       if (filter.onWhat) {
         const matchesObject = deepEqual(tuple.object, filter.onWhat);
-        const matchesSubject = deepEqual(tuple.subject, filter.onWhat);
+        const matchesSubject =
+          !filter.who && deepEqual(tuple.subject, filter.onWhat);
         if (!matchesObject && !matchesSubject) continue;
       }
       idsToDelete.push(id);

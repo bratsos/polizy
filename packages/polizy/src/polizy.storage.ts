@@ -36,7 +36,7 @@ export interface StorageAdapter<
    * @param filter An object containing optional filter criteria:
    *   - `who`: The subject (or object acting as subject) of the tuple.
    *   - `was`: The relation of the tuple.
-   *   - `onWhat`: The object of the tuple.
+   *   - `onWhat`: Matches the object and, when `who` is absent, also the subject.
    * @returns A promise resolving to the number of tuples deleted.
    */
   delete(filter: {
@@ -45,9 +45,7 @@ export interface StorageAdapter<
     onWhat?: AnyObject<O>;
   }): Promise<number>;
   /**
-   * Finds stored tuples matching the filter. The delete/find subject-position
-   * semantics: a `who` constraint always pins the subject; `onWhat` matches the
-   * subject position only when `who` is absent.
+   * Finds stored tuples matching the filter.
    * @param options Optional pagination (`limit`, `offset`) applied in stable order.
    */
   findTuples(

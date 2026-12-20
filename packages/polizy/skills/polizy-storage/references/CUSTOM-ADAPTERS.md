@@ -114,13 +114,12 @@ Delete every tuple matching, with all present clauses AND-ed:
 ```
 (who?    subject == who) AND
 (was?    relation == was) AND
-(onWhat? object == onWhat OR subject == onWhat)
+(onWhat? object == onWhat OR (!who AND subject == onWhat))
 ```
 
 - The subject-position arm of `onWhat` (matching `subject == onWhat`) lets a
-  resource be revoked as both object and subject of links. But because it is
-  AND-ed under `who`, an explicit `who` is **never dropped** — when `who` is
-  present, the only rows the subject-arm can add are ones where `who == onWhat`.
+  resource be revoked as both object and subject of links when `who` is absent.
+  When `who` is present, match `onWhat` only against the object, even for self-links.
   Do not OR the subject match out at the top level; that over-deletes (the 0.2.x and earlier
   Prisma bug, e.g. `removeParent` wiping a parent's own parent link).
 - An empty filter (no `who`, `was`, or `onWhat`) must delete **nothing** and
@@ -341,7 +340,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
       const matchesObject =
         tuple.object.type === filter.onWhat.type &&
         tuple.object.id === filter.onWhat.id;
-      const matchesSubject =
+      const matchesSubject = !filter.who &&
         tuple.subject.type === filter.onWhat.type &&
         tuple.subject.id === filter.onWhat.id;
       if (!matchesObject && !matchesSubject) {
@@ -490,8 +489,10 @@ export class MongoStorageAdapter implements StorageAdapter<any, any> {
       query.relation = filter.was;
     }
 
-    // onWhat matches the OBJECT or the SUBJECT position (AND-ed with `who`).
-    if (filter.onWhat) {
+    if (filter.onWhat && filter.who) {
+      query.objectType = filter.onWhat.type;
+      query.objectId = filter.onWhat.id;
+    } else if (filter.onWhat) {
       query.$or = [
         { objectType: filter.onWhat.type, objectId: filter.onWhat.id },
         { subjectType: filter.onWhat.type, subjectId: filter.onWhat.id },
@@ -628,7 +629,7 @@ export class RedisStorageAdapter implements StorageAdapter<any, any> {
 
     // Find matching tuples first. NOTE: a complete implementation must also
     // honor the subject-position arm of `onWhat` (object==onWhat OR
-    // subject==onWhat) — index by object AND subject and union the matches.
+    // (!who AND subject==onWhat)) — index by object AND subject and union the matches.
     const tuples = await this.findTuples({
       subject: filter.who,
       relation: filter.was,

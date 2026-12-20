@@ -165,7 +165,7 @@ interface StorageAdapter<S, O> {
   write(tuples: InputTuple<S, O>[]): Promise<StoredTuple<S, O>[]>;
 
   // (who? subject==who) AND (was? relation==was)
-  //   AND (onWhat? object==onWhat OR subject==onWhat).
+  //   AND (onWhat? object==onWhat OR (!who AND subject==onWhat)).
   // An explicit `who` is never dropped — the subject-position arm of `onWhat`
   // only fires when `who` is absent. Returns the number deleted.
   delete(filter: {

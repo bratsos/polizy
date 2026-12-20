@@ -123,6 +123,8 @@ Requires this attribute condition:
 
 If a check evaluates a grant with an attribute condition, but the required value is missing from the `context` parameter or has a mismatched type, **the condition immediately fails** (fail-closed).
 
+For `ne`, the two JSON scalars must have the same type. For `nin` with a nonempty list, at least one entry must share the context value's type. An empty exclusion list accepts any present JSON scalar.
+
 Similarly, **malformed condition shapes** in the storage backend (e.g. `attributes` not being an array, null or non-object predicate entries, or non-string attribute paths) will **fail closed (deny)** instead of throwing a runtime error mid-check.
 
 :::

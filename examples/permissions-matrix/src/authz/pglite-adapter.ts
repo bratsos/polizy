@@ -59,14 +59,33 @@ type Row = {
 /** JSON has no Date type, so `validSince`/`validUntil` come back as ISO strings;
  *  turn them back into Dates so the engine's condition logic gets what it expects. */
 export function reviveCondition(raw: unknown): Condition | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
+  if (raw == null) return undefined;
+  // Only a missing column means no condition. A corrupt constraint must
+  // survive decoding as an invalid condition so the engine denies the row.
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { validUntil: new Date(Number.NaN) };
+  }
   const c = raw as Record<string, unknown>;
   const out: Condition = {};
-  if (c.validSince != null) out.validSince = new Date(c.validSince as string);
-  if (c.validUntil != null) out.validUntil = new Date(c.validUntil as string);
-  if (Array.isArray(c.attributes))
+  for (const field of ["validSince", "validUntil"] as const) {
+    const value = c[field];
+    if (value !== undefined) {
+      out[field] =
+        value instanceof Date
+          ? value
+          : new Date(
+              typeof value === "string" || typeof value === "number"
+                ? value
+                : Number.NaN,
+            );
+    }
+  }
+  if (c.attributes !== undefined) {
+    if (!Array.isArray(c.attributes))
+      return { validUntil: new Date(Number.NaN) };
     out.attributes = c.attributes as Condition["attributes"];
-  return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return out;
 }
 
 function toStoredTuple<S extends string, O extends string>(
@@ -118,7 +137,7 @@ export function createPGliteAdapter<
 
     /** Mirrors the in-memory contract exactly:
      *    (who? subject == who) AND (was? relation == was)
-     *    AND (onWhat? object == onWhat OR subject == onWhat)
+     *    AND (onWhat? object == onWhat OR (!who AND subject == onWhat))
      *  Empty filter deletes nothing (guards against wiping the table). */
     async delete(filter: {
       who?: Subject<S> | AnyObject<O>;
@@ -138,7 +157,9 @@ export function createPGliteAdapter<
         const ot = p(filter.onWhat.type);
         const oi = p(filter.onWhat.id);
         where.push(
-          `((object_type = ${ot} AND object_id = ${oi}) OR (subject_type = ${ot} AND subject_id = ${oi}))`,
+          filter.who
+            ? `(object_type = ${ot} AND object_id = ${oi})`
+            : `((object_type = ${ot} AND object_id = ${oi}) OR (subject_type = ${ot} AND subject_id = ${oi}))`,
         );
       }
       const res = await db.query(

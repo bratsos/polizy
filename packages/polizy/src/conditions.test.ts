@@ -86,6 +86,39 @@ describe("isConditionValid", () => {
         false,
       );
     });
+    it("requires an own context value even for negative comparisons", () => {
+      for (const predicate of [
+        cond("user.tier", "ne", "free"),
+        cond("user.tier", "nin", ["free"]),
+      ]) {
+        for (const ctx of [
+          undefined,
+          {},
+          { user: {} },
+          { user: { tier: undefined } },
+          { user: Object.create({ tier: "pro" }) },
+        ]) {
+          assert.equal(isConditionValid(predicate, ctx), false);
+        }
+      }
+    });
+    it("requires a comparable type for ne and nin, including mixed lists", () => {
+      for (const tier of [1, true, null, {}, [], Number.NaN]) {
+        assert.equal(
+          isConditionValid(cond("tier", "ne", "free"), { tier }),
+          false,
+        );
+        assert.equal(
+          isConditionValid(cond("tier", "nin", ["free"]), { tier }),
+          false,
+        );
+      }
+      const mixed = cond("tier", "nin", ["free", 1, null]);
+      assert.equal(isConditionValid(mixed, { tier: 2 }), true);
+      assert.equal(isConditionValid(mixed, { tier: "pro" }), true);
+      assert.equal(isConditionValid(mixed, { tier: null }), false);
+      assert.equal(isConditionValid(mixed, { tier: false }), false);
+    });
     it("ne", () => {
       assert.equal(
         isConditionValid(cond("tier", "ne", "free"), { tier: "pro" }),
@@ -186,4 +219,28 @@ describe("isConditionValid", () => {
       assert.equal(isConditionValid(c, { dept: "eng" }), false);
     });
   });
+});
+
+it("rejects malformed attribute containers and operands before matching", () => {
+  for (const attributes of [null, false, "", 0]) {
+    assert.equal(
+      isConditionValid({ attributes } as unknown as Condition),
+      false,
+    );
+  }
+  for (const [operator, value] of [
+    ["eq", undefined],
+    ["ne", undefined],
+    ["ne", ["pro"]],
+    ["ne", {}],
+    ["nin", [["pro"]]],
+    ["in", ["pro", ["free"]]],
+    ["lt", Number.POSITIVE_INFINITY],
+  ] as const) {
+    const condition = {
+      attributes: [{ attribute: "tier", operator, value }],
+    } as unknown as Condition;
+    for (const tier of ["pro", 1, null, undefined])
+      assert.equal(isConditionValid(condition, { tier }), false);
+  }
 });

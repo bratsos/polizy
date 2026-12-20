@@ -265,6 +265,34 @@ describe("read cost for a subject with many tuples", () => {
 });
 
 describe("read-layer identity", () => {
+  it("keeps distinct storage queries separate inside one scope", async () => {
+    const a = new AuthSystem({
+      schema: defineSchema({
+        relations: { viewer: { type: "direct" } },
+        actionToRelations: { view: ["viewer"] },
+      }),
+      storage: new InMemoryStorageAdapter(),
+      maxDepthBehavior: "deny",
+    });
+    const tagged = { ...DOC("d"), region: "west" };
+    for (const [miss, hit] of [
+      [tagged, DOC("d")],
+      [{ type: "document:x", id: "1" }, DOC("x:1")],
+    ] as const) {
+      const who = USER("alice");
+      await a.allow({ who, toBe: "viewer", onWhat: hit });
+      const q = { who, onWhat: hit, canThey: "view" as const };
+      assert.equal(await a.check(q), true);
+      for (const preload of [true, false]) {
+        const decisions = await a.withReadScope(
+          (s) => s.checkMany([{ ...q, onWhat: miss }, q]),
+          { consistency: "strong", preload },
+        );
+        assert.deepEqual(decisions, [false, true]);
+      }
+    }
+  });
+
   it("treats objects with extra properties as distinct (full-value identity)", async () => {
     const storage = new InMemoryStorageAdapter<
       "user" | "team",
