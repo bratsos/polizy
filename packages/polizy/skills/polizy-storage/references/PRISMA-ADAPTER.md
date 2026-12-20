@@ -1,6 +1,6 @@
 # Prisma Adapter Setup
 
-Complete guide for setting up the Prisma storage adapter (`polizy 0.7.0`, supporting Prisma 6, 7, and 8).
+Complete guide for setting up the Prisma storage adapter (`polizy 0.8.x`, supporting Prisma 6, 7, and 8).
 
 The adapter is exported from the **`polizy/prisma-storage`** subpath (so the core
 entry never pulls in `@prisma/client`) and is a **factory function**, not a
@@ -395,7 +395,7 @@ model PolizyTuple {
 ```
 
 Keep the column as `Json?` (this is what the library's own schema uses with the
-SQLite provider). The adapter serializes/parses the JSON for you and revives
+SQLite provider). A missing condition column value means an unconditional grant. Malformed stored restrictions, including a null date inside a condition, deny access in 0.8. The adapter serializes/parses the JSON for you and revives
 `validSince`/`validUntil` to `Date` on read on every provider — do not store
 `condition` as a hand-rolled `String`.
 

@@ -219,7 +219,11 @@ defineStorageAdapterTestSuite("MyCustomStorageAdapter", {
 });
 ```
 
-In addition to basic write, read, and delete contracts, the 0.7.0 suite tests:
+The 0.8 suite checks that deleting a self-link leaves other outgoing links intact. For example, removing `g → g` must preserve `g → other`, even if both links use the same relation. Repeating the removal should return zero.
+
+If you decode conditions from JSON, preserve invalid restrictions so the engine denies the tuple. Dropping malformed `attributes` or an invalid time limit can turn a restricted grant into an unconditional one.
+
+The suite also checks the contracts added in 0.7.0.
 
 * Full `condition` round-trip (`validSince`, `validUntil`, and `attributes`).
 * Re-writing an existing tuple without a `condition` preserves its existing condition.

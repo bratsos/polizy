@@ -155,6 +155,8 @@ describe("authorization", () => {
 
 ## Storage Interface
 
+Match `onWhat` against the object when `who` is supplied, even if both identify the same group. With no `who`, it can match either endpoint. The 0.8 [adapter tests](references/CUSTOM-ADAPTERS.md#testing-your-adapter) cover self-links. Preserve malformed restrictions on read so the engine denies them.
+
 All adapters implement the same contract. You can validate any custom adapter using the published contract test suite `polizy/storage-tests`.
 The bundled `InMemoryStorageAdapter` and `PrismaAdapter` are both held to this contract, so they behave identically:
 

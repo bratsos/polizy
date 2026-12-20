@@ -34,6 +34,8 @@ await authz.disallowAllMatching({
 });
 ```
 
+When `who` is present, `onWhat` matches only the object. This also applies to `removeMember` and `removeParent`. Removing a group's link to itself preserves its links to other groups.
+
 ### Scenario B: Deleting an Object (Object Cleanup)
 
 When an object is deleted from your system, you want to clean up all authorization rules referencing it to prevent dangling tuples. Pass only the `onWhat` parameter to remove all tuples touching that object.
