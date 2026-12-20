@@ -206,6 +206,10 @@ import { everyone } from "polizy";
 await roles.assignRole(everyone("user"), guideRole); // everyone is a Guide
 ```
 
+## Concurrent membership changes
+
+Registries sharing a catalog instance serialize `assignRole` and `deleteRole` for the same role. Deletion waits for an earlier assignment, and a later assignment sees the missing catalog entry. For separate catalog instances, independent transactions or other processes, coordinate these operations in your database with a shared lock or serializable transaction and retry conflicts.
+
 ## Persisting the catalog
 
 The catalog tracks role existence and labels so permission-less roles stay

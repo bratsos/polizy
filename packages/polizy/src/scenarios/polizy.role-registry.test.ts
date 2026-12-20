@@ -142,6 +142,37 @@ describe("RoleRegistry", () => {
     assert.deepEqual(members, ["user:alice", "user:bob"]);
   });
 
+  it("serializes assignment and deletion across registries sharing a catalog", async () => {
+    const catalog = new InMemoryRoleCatalog();
+    const writer = new RoleRegistry(authz, schema, { catalog });
+    const remover = new RoleRegistry(authz, schema, { catalog });
+    const args = { tenant: W, name: "ops", can: ["view_bookings"] as const };
+    const role = await writer.defineRole(args);
+    const read = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const get = catalog.get.bind(catalog);
+    catalog.get = async (tenant, key) => {
+      const record = await get(tenant, key);
+      read.resolve();
+      await resume.promise;
+      return record;
+    };
+    const assignment = writer.assignRole(alice, role);
+    await read.promise;
+    const deletion = remover.deleteRole(role);
+    await new Promise((resolve) => setImmediate(resolve));
+    resume.resolve();
+    await assignment;
+    assert.deepEqual(await deletion, { caps: 1, members: 1 });
+    await assert.rejects(writer.assignRole(alice, role), SchemaError);
+    await writer.defineRole(args);
+    assert.deepEqual(await writer.listRoleMembers(role), []);
+    assert.equal(
+      await authz.check({ who: alice, onWhat: W, canThey: "view_bookings" }),
+      false,
+    );
+  });
+
   it("deleteRole cascades caps and memberships", async () => {
     const ops = await roles.defineRole({
       tenant: W,

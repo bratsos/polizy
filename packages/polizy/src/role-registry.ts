@@ -103,6 +103,13 @@ export interface PermissionMatrix<S extends AnyRoleScaffoldedSchema> {
   roles: Array<{ name: string; label?: string; can: Set<GrantableAction<S>> }>;
 }
 
+// Registries using the same catalog in this process must agree on the
+// order of assignment and deletion for a given role.
+const membershipLocks = new WeakMap<
+  RoleCatalogStore,
+  Map<string, Promise<void>>
+>();
+
 export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
   private readonly authz: AuthSystem<S>;
   private readonly roleType: string;
@@ -255,28 +262,52 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
     await this.syncCatalogActions(role);
   }
 
+  private async withMembershipLock<T>(
+    role: RoleRef<S>,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!this.catalog) return run();
+    let locks = membershipLocks.get(this.catalog);
+    if (!locks) {
+      locks = new Map();
+      membershipLocks.set(this.catalog, locks);
+    }
+    const previous = locks.get(role.id);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    locks.set(role.id, promise);
+    try {
+      if (previous) await previous;
+      return await run();
+    } finally {
+      if (locks.get(role.id) === promise) locks.delete(role.id);
+      resolve();
+    }
+  }
+
   /** Assign a subject to a role (optionally time-boxed/conditional). */
   async assignRole(
     user: Subject<SchemaSubjectTypes<S>> | AnyObject<SchemaObjectTypes<S>>,
     role: RoleRef<S>,
     when?: Condition,
   ): Promise<void> {
-    if (this.catalog) {
-      const exists = await this.catalog.get(
-        this.tenantKey(role.tenant),
-        role.name,
-      );
-      if (!exists) {
-        throw new SchemaError(
-          `Cannot assign unknown role '${role.name}' in tenant '${this.tenantKey(role.tenant)}'.`,
+    return this.withMembershipLock(role, async () => {
+      if (this.catalog) {
+        const exists = await this.catalog.get(
+          this.tenantKey(role.tenant),
+          role.name,
         );
+        if (!exists) {
+          throw new SchemaError(
+            `Cannot assign unknown role '${role.name}' in tenant '${this.tenantKey(role.tenant)}'.`,
+          );
+        }
       }
-    }
-    await this.authz.addMember({
-      member: user,
-      group: this.bare(role),
-      as: this.assigneeRelation as TypedRelation<S>,
-      condition: when,
+      await this.authz.addMember({
+        member: user,
+        group: this.bare(role),
+        as: this.assigneeRelation as TypedRelation<S>,
+        condition: when,
+      });
     });
   }
 
@@ -296,13 +327,17 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
   async deleteRole(
     role: RoleRef<S>,
   ): Promise<{ caps: number; members: number }> {
-    // Caps first (role is the subject), then memberships (role is the object).
-    const caps = await this.authz.disallowAllMatching({ who: this.bare(role) });
-    const members = await this.authz.disallowAllMatching({
-      onWhat: this.bare(role),
+    return this.withMembershipLock(role, async () => {
+      // Caps first (role is the subject), then memberships (role is the object).
+      const caps = await this.authz.disallowAllMatching({
+        who: this.bare(role),
+      });
+      const members = await this.authz.disallowAllMatching({
+        onWhat: this.bare(role),
+      });
+      await this.catalog?.remove(this.tenantKey(role.tenant), role.name);
+      return { caps, members };
     });
-    await this.catalog?.remove(this.tenantKey(role.tenant), role.name);
-    return { caps, members };
   }
 
   // --- reads ---------------------------------------------------------------
