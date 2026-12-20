@@ -387,3 +387,22 @@ describe("AuthSystem.listAccessibleObjects", () => {
     );
   });
 });
+
+test("an empty action mapping stops inheritance in both lists and checks", async () => {
+  const schema = defineSchema({
+    relations: { editor: { type: "direct" }, parent: { type: "hierarchy" } },
+    actionToRelations: { view: [], edit: ["editor"] },
+    hierarchyPropagation: { view: ["edit"] },
+  });
+  const a = new AuthSystem({ schema, storage: new InMemoryStorageAdapter() });
+  const who = { type: "user", id: "u" };
+  const child = { type: "doc", id: "d" };
+  const parent = { type: "folder", id: "p" };
+  await a.allow({ who, toBe: "editor", onWhat: parent });
+  await a.setParent({ child, parent });
+  assert.equal(await a.check({ who, onWhat: child, canThey: "view" }), false);
+  assert.deepEqual(
+    (await a.listAccessibleObjects({ who, ofType: "doc" })).accessible,
+    [],
+  );
+});

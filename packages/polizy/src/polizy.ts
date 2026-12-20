@@ -342,6 +342,8 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       readonly string[]
     >;
     for (const [childAction, parentActions] of Object.entries(prop)) {
+      // The forward resolver stops at an action with no granting relations.
+      if (!this.schema.actionToRelations[childAction]?.length) continue;
       for (const pa of parentActions) {
         const list = inverseProp.get(pa);
         if (list) list.push(childAction);
