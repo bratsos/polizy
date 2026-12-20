@@ -248,37 +248,21 @@ Use a folder hierarchy:
 await authz.allow({ who: user, toBe: "viewer", onWhat: folder });
 ```
 
-### 3. Cache Check Results (With Caution)
+### 3. Share reads within a request
 
-For read-heavy workloads, consider caching:
+Use `withReadScope` to share tuple reads while rendering one response. Open a fresh scope after writes. Each check can supply its own context.
 
 ```typescript
-import { LRUCache } from "lru-cache";
-
-const permissionCache = new LRUCache<string, boolean>({
-  max: 10000,
-  ttl: 60000  // 1 minute
+const permissions = await authz.withReadScope(async (scope) => {
+  const who = { type: "user", id: "alice" } as const;
+  const onWhat = { type: "document", id: "doc1" } as const;
+  const view = await scope.check({ who, canThey: "view", onWhat });
+  const edit = await scope.check({ who, canThey: "edit", onWhat });
+  return { view, edit };
 });
-
-async function cachedCheck(who: Subject, action: string, onWhat: AnyObject) {
-  const key = `${who.type}:${who.id}|${action}|${onWhat.type}:${onWhat.id}`;
-
-  let result = permissionCache.get(key);
-  if (result !== undefined) {
-    return result;
-  }
-
-  result = await authz.check({ who, canThey: action, onWhat });
-  permissionCache.set(key, result);
-  return result;
-}
 ```
 
-**Cache invalidation triggers:**
-- `allow()` - Invalidate subject's permissions
-- `disallowAllMatching()` - Invalidate affected permissions
-- `addMember()` / `removeMember()` - Invalidate member's permissions
-- `setParent()` / `removeParent()` - Invalidate hierarchy descendants
+A cached decision can outlive a revocation or a grant's time window. Group and parent changes can affect many subjects and objects. A fixed TTL or clearing only the edited tuple's key can leave stale grants in an application cache.
 
 ### 4. Batch Permission Grants
 

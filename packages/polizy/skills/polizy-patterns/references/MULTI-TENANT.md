@@ -16,7 +16,7 @@ There are two main approaches:
 | Approach | Description | Use Case |
 |----------|-------------|----------|
 | **Hierarchy-Based** | Resources have parent → organization | Simpler, recommended for most |
-| **Tenant-Prefixed** | IDs include tenant: `acme:doc1` | Complete isolation |
+| **Tenant-Prefixed** | Encode tenant and resource together | Tenant-local IDs |
 
 ## Approach 1: Hierarchy-Based (Recommended)
 
@@ -204,14 +204,13 @@ async function getMyDocuments(userId: string) {
 
 ## Approach 2: Tenant-Prefixed IDs
 
-Include tenant in object IDs for complete isolation.
+Include the tenant when local IDs repeat across organizations. Use the same encoding for grants, checks and revocations. If you change an existing format, reconcile stored tuples before switching readers.
 
 ### ID Format
 
 ```
-{tenant}:{resource_type}:{resource_id}
-acme:document:doc123
-globex:document:doc456
+["acme","document","doc123"]
+["globex","document","doc456"]
 ```
 
 ### Schema
@@ -239,7 +238,7 @@ const schema = defineSchema({
 
 ```typescript
 function tenantId(orgId: string, type: string, id: string) {
-  return `${orgId}:${type}:${id}`;
+  return JSON.stringify([orgId, type, id]);
 }
 
 async function createDocument(userId: string, orgId: string, content: string) {
@@ -520,7 +519,7 @@ await authz.setParent({ child: docObj, parent: org });
 
 ```typescript
 // ❌ Bad - exposes tenant structure
-return { id: "acme:document:doc123" };
+return { id: tenantId("acme", "document", "doc123") };
 
 // ✅ Good - use clean IDs externally
 return { id: "doc123", orgId: "acme" };

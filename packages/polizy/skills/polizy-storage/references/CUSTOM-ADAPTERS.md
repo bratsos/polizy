@@ -183,6 +183,10 @@ interface AttributePredicate {
 > condition logic expects `Date`, and passing strings makes time-based grants
 > throw (this was the 0.2.x and earlier Prisma bug). Preserve `attributes` verbatim.
 
+## Choosing storage keys
+
+Keep each identity component separate. For string keys, encode an array of the fields that define the tuple. For relational stores, use a composite unique constraint. When changing an existing encoding, migrate stored keys and secondary indexes together. Resolve previously ambiguous keys against trusted records.
+
 ## Minimal Implementation
 
 ```typescript
@@ -192,7 +196,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
   private tuples: Map<string, StoredTuple<any, any>> = new Map();
 
   private getTupleKey(tuple: InputTuple<any, any>): string {
-    return `${tuple.subject.type}:${tuple.subject.id}|${tuple.relation}|${tuple.object.type}:${tuple.object.id}`;
+    return JSON.stringify([tuple.subject.type, tuple.subject.id, tuple.relation, tuple.object.type, tuple.object.id]);
   }
 
   async write(tuples: InputTuple<any, any>[]): Promise<StoredTuple<any, any>[]> {
@@ -274,7 +278,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
         tuple.relation === relation &&
         (!options?.subjectType || tuple.subject.type === options.subjectType)
       ) {
-        const key = `${tuple.subject.type}:${tuple.subject.id}`;
+        const key = JSON.stringify([tuple.subject.type, tuple.subject.id]);
         if (!seen.has(key)) {
           subjects.push(tuple.subject);
           seen.add(key);
@@ -301,7 +305,7 @@ export class MyStorageAdapter implements StorageAdapter<any, any> {
         tuple.relation === relation &&
         (!options?.objectType || tuple.object.type === options.objectType)
       ) {
-        const key = `${tuple.object.type}:${tuple.object.id}`;
+        const key = JSON.stringify([tuple.object.type, tuple.object.id]);
         if (!seen.has(key)) {
           objects.push(tuple.object);
           seen.add(key);
@@ -446,7 +450,7 @@ export class MongoStorageAdapter implements StorageAdapter<any, any> {
 
     for (const tuple of tuples) {
       const doc = this.tupleToDocument(tuple);
-      const id = `${doc.subjectType}:${doc.subjectId}|${doc.relation}|${doc.objectType}:${doc.objectId}`;
+      const id = JSON.stringify([doc.subjectType, doc.subjectId, doc.relation, doc.objectType, doc.objectId]);
 
       // Idempotent upsert keyed on the triple. Only $set the condition when the
       // input provides one, so re-grants without a `when` keep the old one.
@@ -585,15 +589,15 @@ export class RedisStorageAdapter implements StorageAdapter<any, any> {
   }
 
   private getTupleKey(tuple: InputTuple<any, any>): string {
-    return `${this.prefix}tuple:${tuple.subject.type}:${tuple.subject.id}|${tuple.relation}|${tuple.object.type}:${tuple.object.id}`;
+    return this.prefix + JSON.stringify(["tuple", tuple.subject.type, tuple.subject.id, tuple.relation, tuple.object.type, tuple.object.id]);
   }
 
   private getSubjectKey(subject: { type: string; id: string }): string {
-    return `${this.prefix}subject:${subject.type}:${subject.id}`;
+    return this.prefix + JSON.stringify(["subject", subject.type, subject.id]);
   }
 
   private getObjectKey(object: { type: string; id: string }): string {
-    return `${this.prefix}object:${object.type}:${object.id}`;
+    return this.prefix + JSON.stringify(["object", object.type, object.id]);
   }
 
   async write(tuples: InputTuple<any, any>[]): Promise<StoredTuple<any, any>[]> {

@@ -182,134 +182,30 @@ await authz.allow({ who: alice, toBe: "viewer", onWhat: resource });
 
 ## Caching Strategies
 
-### Simple LRU Cache
+Use `withReadScope` to share tuple reads while rendering one response. Open a fresh scope after writes. Each check can supply its own context.
 
 ```typescript
-import { LRUCache } from "lru-cache";
-
-const checkCache = new LRUCache<string, boolean>({
-  max: 10000,       // Max entries
-  ttl: 60 * 1000,   // 1 minute TTL
+const permissions = await authz.withReadScope(async (scope) => {
+  const who = { type: "user", id: "alice" } as const;
+  const onWhat = { type: "document", id: "doc1" } as const;
+  const view = await scope.check({ who, canThey: "view", onWhat });
+  const edit = await scope.check({ who, canThey: "edit", onWhat });
+  return { view, edit };
 });
-
-async function cachedCheck(
-  who: Subject,
-  canThey: string,
-  onWhat: AnyObject
-): Promise<boolean> {
-  const key = `${who.type}:${who.id}|${canThey}|${onWhat.type}:${onWhat.id}`;
-
-  const cached = checkCache.get(key);
-  if (cached !== undefined) {
-    return cached;
-  }
-
-  const result = await authz.check({ who, canThey, onWhat });
-  checkCache.set(key, result);
-  return result;
-}
 ```
 
-### Cache Invalidation
+A cached decision can outlive a revocation or a grant's time window. Group and parent changes can affect many subjects and objects. A fixed TTL or clearing only the edited tuple's key can leave stale grants in an application cache.
+
+### Representing identity in an application index
+
+A type of `a:b` with ID `c` and a type of `a` with ID `b:c` both produce `a:b:c` under delimiter concatenation. Encode the pair as separate values.
 
 ```typescript
-class CachedAuthSystem {
-  private authz: AuthSystem<any>;
-  private cache: LRUCache<string, boolean>;
-
-  constructor(authz: AuthSystem<any>) {
-    this.authz = authz;
-    this.cache = new LRUCache({ max: 10000, ttl: 60000 });
-  }
-
-  async check(params: CheckParams): Promise<boolean> {
-    const key = this.getCacheKey(params);
-    const cached = this.cache.get(key);
-    if (cached !== undefined) return cached;
-
-    const result = await this.authz.check(params);
-    this.cache.set(key, result);
-    return result;
-  }
-
-  async allow(params: AllowParams): Promise<void> {
-    await this.authz.allow(params);
-    // Invalidate affected cache entries
-    this.invalidateForSubject(params.who);
-  }
-
-  async disallowAllMatching(params: DisallowParams): Promise<void> {
-    await this.authz.disallowAllMatching(params);
-    if (params.who) {
-      this.invalidateForSubject(params.who);
-    }
-    if (params.onWhat) {
-      this.invalidateForObject(params.onWhat);
-    }
-  }
-
-  private invalidateForSubject(subject: Subject): void {
-    const prefix = `${subject.type}:${subject.id}|`;
-    for (const key of this.cache.keys()) {
-      if (key.startsWith(prefix)) {
-        this.cache.delete(key);
-      }
-    }
-  }
-
-  private invalidateForObject(object: AnyObject): void {
-    const suffix = `|${object.type}:${object.id}`;
-    for (const key of this.cache.keys()) {
-      if (key.endsWith(suffix)) {
-        this.cache.delete(key);
-      }
-    }
-  }
-
-  private getCacheKey(params: CheckParams): string {
-    return `${params.who.type}:${params.who.id}|${params.canThey}|${params.onWhat.type}:${params.onWhat.id}`;
-  }
-}
+const objectKey = (object: { type: string; id: string }) =>
+  JSON.stringify([object.type, object.id]);
 ```
 
-### Redis Cache
-
-```typescript
-import Redis from "ioredis";
-
-class RedisCachedCheck {
-  private redis: Redis;
-  private authz: AuthSystem<any>;
-  private ttl: number;
-
-  constructor(redis: Redis, authz: AuthSystem<any>, ttlSeconds = 60) {
-    this.redis = redis;
-    this.authz = authz;
-    this.ttl = ttlSeconds;
-  }
-
-  async check(params: CheckParams): Promise<boolean> {
-    const key = `polizy:check:${params.who.type}:${params.who.id}:${params.canThey}:${params.onWhat.type}:${params.onWhat.id}`;
-
-    const cached = await this.redis.get(key);
-    if (cached !== null) {
-      return cached === "1";
-    }
-
-    const result = await this.authz.check(params);
-    await this.redis.setex(key, this.ttl, result ? "1" : "0");
-    return result;
-  }
-
-  async invalidateUser(userId: string): Promise<void> {
-    const pattern = `polizy:check:user:${userId}:*`;
-    const keys = await this.redis.keys(pattern);
-    if (keys.length > 0) {
-      await this.redis.del(...keys);
-    }
-  }
-}
-```
+This key identifies a bare object only. A decision can also depend on the actor, action, extra object properties, context, contextual tuples, time and the database view. Use the scope above to let the engine account for those differences.
 
 ## Batch Operations
 
@@ -529,9 +425,8 @@ I/O, ~100× the engine's actual cost, not polizy).
 2. **Trust memoization, still bound depth** - No exponential blow-up and cycles
    terminate, but each unique node is one round trip; configure
    `defaultCheckDepth` (default 20).
-3. **Cache across calls** - Memoization is per-`check()`; add an app-level cache
-   for repeated checks.
-4. **Invalidate carefully** - Clear cache on permission changes.
+3. **Share reads** with `withReadScope` or `checkMany` within a request.
+4. **Start a fresh scope** after changes to grants, memberships or parents.
 5. **Batch + idempotent writes** - Use `allowMany` / `storage.write` in bulk;
    re-grants upsert, they don't duplicate.
 6. **Paginate reads** - `listTuples` / `listAccessibleObjects` take
