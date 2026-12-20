@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SchemaError } from "../errors.ts";
+import { InMemoryStorageAdapter } from "../polizy.in-memory.storage.ts";
+import { AuthSystem } from "../polizy.ts";
+import { withRoleScaffold } from "../role-scaffold.ts";
 import {
   fieldSeparator,
   groupRelations,
@@ -108,6 +111,76 @@ describe("defineSchema validation", () => {
         },
         fieldLevelObjects: ["document"],
       }),
+    );
+  });
+});
+
+describe("schema names shared with Object.prototype", () => {
+  const who = { type: "user", id: "u" } as const;
+  const onWhat = { type: "document", id: "d" } as const;
+
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    it(`rejects undeclared ${name} in schema references and writes, and denies checks`, async () => {
+      const schema = defineSchema({
+        relations: { viewer: { type: "direct" } },
+        actionToRelations: { read: ["viewer"] },
+      });
+      const unknown = name as never;
+      assert.throws(
+        () =>
+          defineSchema({ ...schema, actionToRelations: { read: [unknown] } }),
+        SchemaError,
+      );
+      assert.throws(
+        () =>
+          defineSchema({
+            ...schema,
+            hierarchyPropagation: { read: [unknown] },
+          }),
+        SchemaError,
+      );
+      assert.throws(
+        () =>
+          defineSchema({
+            ...schema,
+            hierarchyPropagation: { [name]: ["read"] } as never,
+          }),
+        SchemaError,
+      );
+      assert.throws(
+        () => withRoleScaffold(schema, { grantable: [unknown] }),
+        SchemaError,
+      );
+      const authz = new AuthSystem({
+        schema,
+        storage: new InMemoryStorageAdapter(),
+      });
+      const grant = { who, toBe: unknown, onWhat };
+      await assert.rejects(authz.allow(grant), SchemaError);
+      await assert.rejects(authz.allowMany([grant]), SchemaError);
+      const query = { who, canThey: unknown, onWhat };
+      assert.equal(await authz.check(query), false);
+      assert.equal((await authz.explain(query)).allowed, false);
+    });
+  }
+
+  it("uses explicitly declared names and preserves a generated __proto__ relation", async () => {
+    const schema = withRoleScaffold(
+      defineSchema({
+        relations: { toString: { type: "direct" } },
+        actionToRelations: { constructor: ["toString"], proto__: ["toString"] },
+      }),
+      { grantable: ["proto__"], capPrefix: "__" },
+    );
+    assert.equal(Object.hasOwn(schema.relations, "__proto__"), true);
+    const authz = new AuthSystem({
+      schema,
+      storage: new InMemoryStorageAdapter(),
+    });
+    await authz.allow({ who, toBe: "toString", onWhat });
+    assert.equal(
+      await authz.check({ who, canThey: "constructor", onWhat }),
+      true,
     );
   });
 });

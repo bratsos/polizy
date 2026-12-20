@@ -226,11 +226,11 @@ export function defineSchema<
   subjectTypes?: ReadonlyArray<SubT>;
   objectTypes?: ReadonlyArray<ObjT>;
 }): AuthSchema<Relations, ActionRelations, HierarchyProp, SubT, ObjT> {
-  for (const action in schema.actionToRelations) {
+  for (const action of Object.keys(schema.actionToRelations)) {
     const relationsForAction = schema.actionToRelations[action];
     if (relationsForAction) {
       for (const relation of relationsForAction) {
-        if (!(relation in schema.relations)) {
+        if (!Object.hasOwn(schema.relations, relation)) {
           throw new SchemaError(
             `Action '${String(action)}' references undefined relation '${String(
               relation,
@@ -241,8 +241,8 @@ export function defineSchema<
     }
   }
   if (schema.hierarchyPropagation) {
-    for (const childAction in schema.hierarchyPropagation) {
-      if (!(childAction in schema.actionToRelations)) {
+    for (const childAction of Object.keys(schema.hierarchyPropagation)) {
+      if (!Object.hasOwn(schema.actionToRelations, childAction)) {
         throw new SchemaError(
           `hierarchyPropagation references undefined child action '${String(
             childAction,
@@ -252,7 +252,7 @@ export function defineSchema<
       const parentActions = schema.hierarchyPropagation[childAction];
       if (parentActions) {
         for (const parentAction of parentActions) {
-          if (!(parentAction in schema.actionToRelations)) {
+          if (!Object.hasOwn(schema.actionToRelations, parentAction)) {
             throw new SchemaError(
               `hierarchyPropagation for '${String(
                 childAction,

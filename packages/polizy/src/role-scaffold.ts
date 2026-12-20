@@ -136,7 +136,7 @@ export function withRoleScaffold<
     readonly string[]
   >;
 
-  if (baseRelations[assigneeRelation]) {
+  if (Object.hasOwn(baseRelations, assigneeRelation)) {
     throw new SchemaError(
       `Role scaffold cannot add reserved relation '${assigneeRelation}': it already exists in the schema. Pass a different 'assigneeRelation'.`,
     );
@@ -154,19 +154,26 @@ export function withRoleScaffold<
   for (const action of grantable) {
     if (seen.has(action)) continue;
     seen.add(action);
-    if (!baseActions[action]) {
+    const existing = baseActions[action];
+    if (!Object.hasOwn(baseActions, action) || !existing) {
       throw new SchemaError(
         `Role scaffold 'grantable' action '${action}' is not defined in actionToRelations.`,
       );
     }
     const capName = `${capPrefix}${action}`;
-    if (baseRelations[capName]) {
+    if (Object.hasOwn(baseRelations, capName)) {
       throw new SchemaError(
         `Role scaffold cannot add capability relation '${capName}': it already exists in the schema.`,
       );
     }
-    relations[capName] = { type: "direct" };
-    actionToRelations[action] = [...baseActions[action], capName];
+    // A custom prefix can produce "__proto__". Define a data property.
+    Object.defineProperty(relations, capName, {
+      value: { type: "direct" },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    actionToRelations[action] = [...existing, capName];
   }
 
   const roleScaffold: RoleScaffoldMeta = {

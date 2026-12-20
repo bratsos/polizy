@@ -276,7 +276,18 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       SchemaSubjectTypes<S>,
       SchemaObjectTypes<S>
     >;
-    this.schema = config.schema;
+    // Index only declared names, even for actions like "constructor".
+    this.schema = {
+      ...config.schema,
+      actionToRelations: Object.assign(
+        Object.create(null),
+        config.schema.actionToRelations,
+      ),
+      hierarchyPropagation: Object.assign(
+        Object.create(null),
+        config.schema.hierarchyPropagation,
+      ),
+    };
     this.defaultCheckDepth = config.defaultCheckDepth ?? 20;
     this.maxDepthBehavior = config.maxDepthBehavior ?? "throw";
     this.logger = config.logger ?? noopLogger;
@@ -1486,7 +1497,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       "id"
     > & { relation: TypedRelation<S> },
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>> {
-    if (!this.schema.relations[tuple.relation]) {
+    if (!Object.hasOwn(this.schema.relations, tuple.relation)) {
       throw new SchemaError(
         `Relation '${String(tuple.relation)}' is not defined in the schema.`,
       );
@@ -1532,7 +1543,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }>,
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[]> {
     for (const g of grants) {
-      if (!this.schema.relations[g.toBe]) {
+      if (!Object.hasOwn(this.schema.relations, g.toBe)) {
         throw new SchemaError(
           `Relation '${String(g.toBe)}' is not defined in the schema.`,
         );
