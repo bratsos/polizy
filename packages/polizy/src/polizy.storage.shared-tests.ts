@@ -357,6 +357,25 @@ export function defineStorageAdapterTestSuite(
       );
     });
 
+    it("deleting a self-link preserves other links from the same group", async () => {
+      const group = { type: "group", id: "g" } as const;
+      const other = { type: "group", id: "other" } as const;
+      const filter = { who: group, was: "member", onWhat: group };
+      await adapter.write([
+        { subject: group, relation: "member", object: other },
+      ]);
+      assert.equal(await adapter.delete(filter), 0);
+      await adapter.write([
+        { subject: group, relation: "member", object: group },
+      ]);
+      assert.equal(await adapter.delete(filter), 1);
+      const remaining = await adapter.findTuples({ subject: group });
+      assert.deepEqual(
+        remaining.map((t) => t.object),
+        [other],
+      );
+    });
+
     it("delete({ who, was, onWhat }) does not over-delete when onWhat is also a subject", async () => {
       // removeParent(doc1, f1): must delete only doc1->f1, never f1->root.
       await adapter.write([

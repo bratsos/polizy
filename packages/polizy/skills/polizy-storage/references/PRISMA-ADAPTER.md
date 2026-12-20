@@ -296,7 +296,7 @@ The Prisma adapter is held to the same shared contract as the in-memory adapter:
   expects. (In 0.2.x and earlier these stayed strings and `check()` threw on time-based
   grants — that is fixed.)
 - **`delete()` does not over-delete.** The filter means
-  `(who? subject==who) AND (was? relation==was) AND (onWhat? object==onWhat OR subject==onWhat)`.
+  `(who? subject==who) AND (was? relation==was) AND (onWhat? object==onWhat OR (!who AND subject==onWhat))`.
   An explicit `who` is AND-ed and never dropped, so single-tuple revocations
   (`removeParent`, `removeMember`) no longer remove unrelated rows the way the
   0.2.x and earlier adapter's `who`-dropping `OR` did.

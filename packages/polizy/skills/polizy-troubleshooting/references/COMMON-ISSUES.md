@@ -659,8 +659,9 @@ matched too broadly.
 
 ### Fix
 
-**Upgrade to 0.3.0.** Both adapters now delete by `who AND (object == onWhat OR
-subject == onWhat)` identically. Re-verify your revocation paths after upgrading.
+Version 0.3.0 restored the `who` constraint. Current adapters also restrict
+`onWhat` to the object when `who` is present, even for a self-link. Without
+`who`, `onWhat` can match either endpoint. Recheck revocation paths after upgrading.
 
 ---
 

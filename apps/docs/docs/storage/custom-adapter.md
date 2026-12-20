@@ -140,13 +140,13 @@ When writing a tuple, it is identified by its unique `(subject, relation, object
 The `delete` method receives an object with optional parameters `who`, `was`, and `onWhat`. You must evaluate the filter using a logical **AND**:
 - `who`: If provided, matches the tuple's subject (`subjectType` and `subjectId`).
 - `was`: If provided, matches the tuple's relation (`relation`).
-- `onWhat`: If provided, matches **either** the tuple's object (`objectType` and `objectId`) **OR** the tuple's subject (`subjectType` and `subjectId`).
+- `onWhat`: Matches the object. When `who` is absent, it can also match the subject.
 
 Therefore, your deletion filter criteria should map to:
 ```
 (who == null OR subject == who) AND
 (was == null OR relation == was) AND
-(onWhat == null OR object == onWhat OR subject == onWhat)
+(onWhat == null OR object == onWhat OR (who == null AND subject == onWhat))
 ```
 If the entire filter object is empty (all fields are undefined), return `0` and do not perform a deletion (to guard against accidental database clears).
 

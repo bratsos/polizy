@@ -146,13 +146,13 @@ When the engine requests a write of input tuples:
 The deletion logic uses a logical **AND** between all provided fields:
 * `who`: Maps to the subject (`subjectType` and `subjectId`).
 * `was`: Maps to the relation (`relation`).
-* `onWhat`: Maps to **either** the object (`objectType` and `objectId`) **OR** the subject (`subjectType` and `subjectId`).
+* `onWhat`: Matches the object. When `who` is absent, it can also match the subject.
 
 The matching logic must evaluate to:
 ```
 (who == null OR (subject.type == who.type AND subject.id == who.id)) AND
 (was == null OR relation == was) AND
-(onWhat == null OR (object.type == onWhat.type AND object.id == onWhat.id) OR (subject.type == onWhat.type AND subject.id == onWhat.id))
+(onWhat == null OR (object.type == onWhat.type AND object.id == onWhat.id) OR (who == null AND subject.type == onWhat.type AND subject.id == onWhat.id))
 ```
 
 ### Snapshot Consistency Contract

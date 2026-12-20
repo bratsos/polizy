@@ -137,7 +137,7 @@ export function createPGliteAdapter<
 
     /** Mirrors the in-memory contract exactly:
      *    (who? subject == who) AND (was? relation == was)
-     *    AND (onWhat? object == onWhat OR subject == onWhat)
+     *    AND (onWhat? object == onWhat OR (!who AND subject == onWhat))
      *  Empty filter deletes nothing (guards against wiping the table). */
     async delete(filter: {
       who?: Subject<S> | AnyObject<O>;
@@ -157,7 +157,9 @@ export function createPGliteAdapter<
         const ot = p(filter.onWhat.type);
         const oi = p(filter.onWhat.id);
         where.push(
-          `((object_type = ${ot} AND object_id = ${oi}) OR (subject_type = ${ot} AND subject_id = ${oi}))`,
+          filter.who
+            ? `(object_type = ${ot} AND object_id = ${oi})`
+            : `((object_type = ${ot} AND object_id = ${oi}) OR (subject_type = ${ot} AND subject_id = ${oi}))`,
         );
       }
       const res = await db.query(
