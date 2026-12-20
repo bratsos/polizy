@@ -1,5 +1,12 @@
 # example-scale-benchmark
 
+## 0.1.5
+
+### Patch Changes
+
+- Updated dependencies [6f5d48d]
+  - polizy@0.8.0
+
 ## 0.1.4
 
 ### Patch Changes
