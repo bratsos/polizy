@@ -42,10 +42,11 @@ import { PUBLIC_ID } from "./types.ts";
 const noopLogger: Logger = { warn: () => {}, error: () => {} };
 
 const cacheKey = (
+  reader: Pick<Reader<string, string>, "identity">,
   s: { type: string; id: string },
   r: string,
   o: { type: string; id: string },
-): string => `${s.type}:${s.id}|${r}|${o.type}:${o.id}`;
+): string => JSON.stringify([reader.identity(s), r, reader.identity(o)]);
 
 const objKey = (o: { type: string; id: string }): string => `${o.type}:${o.id}`;
 
@@ -813,7 +814,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // --- Phases 1+2: hierarchy frames → direct/wildcard holder roots (min h). ---
     const roots = new Map<string, { subject: Node; depth: number }>();
     const addRoot = (s: Node, depth: number) => {
-      const k = objKey(s);
+      const k = reader.identity(s);
       const prev = roots.get(k);
       if (!prev || depth < prev.depth) roots.set(k, { subject: s, depth });
     };
@@ -824,7 +825,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         truncated = true;
         return;
       }
-      const k = `${objKey(obj)}|${act}`;
+      const k = `${reader.identity(obj)}|${act}`;
       if (frameSeen.has(k)) return;
       frameSeen.add(k);
       frameQueue.push({ obj, act, h });
@@ -884,7 +885,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         truncated = true;
         return;
       }
-      const k = objKey(s);
+      const k = reader.identity(s);
       const prev = depthOf.get(k);
       if (prev === undefined || depth < prev) {
         depthOf.set(k, depth);
@@ -895,7 +896,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
     for (let d = 0; d <= cap; d++) {
       for (const principal of buckets[d] ?? []) {
-        const k = objKey(principal);
+        const k = reader.identity(principal);
         if (depthOf.get(k) !== d) continue; // superseded by a shorter path
         if (authorized.has(k)) continue;
         authorized.set(k, principal);
@@ -967,7 +968,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const { canThey, onWhat, ofType, context } = args;
     const candidates = new Map<string, Subject<SchemaSubjectTypes<S>>>();
     const addCandidate = (s: { type: string; id: string }) => {
-      candidates.set(objKey(s), s as Subject<SchemaSubjectTypes<S>>);
+      candidates.set(reader.identity(s), s as Subject<SchemaSubjectTypes<S>>);
     };
 
     // Objects whose grantees could reach onWhat: onWhat, its base, its ancestors.
@@ -1116,7 +1117,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         if (gd > cap) truncated = true;
         return;
       }
-      const k = objKey(p);
+      const k = reader.identity(p);
       const prev = cDepth.get(k);
       if (prev === undefined || gd < prev) {
         cDepth.set(k, gd);
@@ -1128,7 +1129,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       addPrincipal({ type: who.type, id: PUBLIC_ID }, 0);
     for (let gd = 0; gd <= maxDepth; gd++) {
       for (const p of cBuckets[gd] ?? []) {
-        const k = objKey(p);
+        const k = reader.identity(p);
         if (cDepth.get(k) !== gd) continue;
         if (closure.has(k)) continue;
         closure.set(k, { principal: p, gd });
@@ -1179,7 +1180,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         truncated = true;
         return;
       }
-      const ok = objKey(obj);
+      const ok = reader.identity(obj);
       objNode.set(ok, obj);
       let m = objActionDepth.get(ok);
       if (!m) {
@@ -1312,9 +1313,9 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
     const potential = new Map<string, TypedObject<S>>();
     const addPotential = (obj: { type: string; id: string }) => {
-      potential.set(objKey(obj), obj as TypedObject<S>);
+      potential.set(reader.identity(obj), obj as TypedObject<S>);
       const base = this.baseObject(obj);
-      if (base) potential.set(objKey(base), base as TypedObject<S>);
+      if (base) potential.set(reader.identity(base), base as TypedObject<S>);
     };
 
     // 1. Objects the subject has a direct relationship to — including wildcard
@@ -1380,7 +1381,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const walkedParents = new Set<string>();
     while (queue.length > 0) {
       const parent = queue.shift() as TypedObject<S>;
-      const pk = objKey(parent);
+      const pk = reader.identity(parent);
       if (walkedParents.has(pk)) continue;
       walkedParents.add(pk);
       for (const hierRel of this.hierRels) {
@@ -1391,7 +1392,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         for (const link of childLinks) {
           if (!isConditionValid(link.condition, context)) continue;
           const child = link.subject as TypedObject<S>;
-          if (!potential.has(objKey(child))) {
+          if (!potential.has(reader.identity(child))) {
             addPotential(child);
             queue.push(child);
           }
@@ -1419,7 +1420,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
             isConditionValid(l.condition, context),
           );
           if (valid) {
-            childToParentMap.set(objKey(obj), valid.object as TypedObject<S>);
+            childToParentMap.set(
+              reader.identity(obj),
+              valid.object as TypedObject<S>,
+            );
             break;
           }
         }
@@ -1461,7 +1465,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           accessible.push({
             object: obj,
             actions: allowed,
-            parent: childToParentMap.get(objKey(obj)),
+            parent: childToParentMap.get(reader.identity(obj)),
           });
         }),
     );
@@ -1661,7 +1665,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     context: Record<string, unknown> | undefined,
     state: ResolveState<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<ResolveOutcome> {
-    const key = cacheKey(who, action as string, onWhat);
+    const key = cacheKey(state.reader, who, action as string, onWhat);
 
     if (state.resolved.has(key)) {
       return { value: state.resolved.get(key) as boolean, stable: true };
@@ -1865,7 +1869,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     noPath: Set<string>,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<{ via: ExplainNode | null; stable: boolean }> {
-    const key = cacheKey(who, action as string, onWhat);
+    const key = cacheKey(reader, who, action as string, onWhat);
     // Stable negative memo: keys proven to have NO granting path (fully
     // explored, not cut short by a cycle or the depth cap) short-circuit, so a
     // shared subproblem isn't re-walked once per path. Without it, explain walks
@@ -2082,7 +2086,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     while (queue.length > 0 && depth <= this.defaultCheckDepth) {
       const next: { type: string; id: string }[] = [];
       for (const obj of queue) {
-        const k = objKey(obj);
+        const k = reader.identity(obj);
         if (seen.has(k)) continue;
         seen.set(k, obj);
         for (const hierRel of this.hierRels) {
@@ -2117,7 +2121,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<void> {
     if (depth > this.defaultCheckDepth) return;
-    const k = objKey(group);
+    const k = reader.identity(group);
     if (seen.has(k)) return;
     seen.add(k);
     if (group.id === PUBLIC_ID) {
@@ -2161,7 +2165,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     context?: Record<string, unknown>,
   ): Promise<AnyObject<SchemaObjectTypes<S>>[]> {
     if (maxDepth <= 0) return [];
-    const subjectKey = objKey(subject);
+    const subjectKey = reader.identity(subject);
     if (visitedGroups.has(subjectKey)) return [];
     visitedGroups.add(subjectKey);
 
@@ -2190,7 +2194,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       for (const tuple of [...memberships, ...wildMemberships]) {
         if (!isConditionValid(tuple.condition, context)) continue;
         const group = tuple.object as AnyObject<SchemaObjectTypes<S>>;
-        const gk = objKey(group);
+        const gk = reader.identity(group);
         if (!seen.has(gk)) {
           seen.add(gk);
           all.push(group);
@@ -2203,7 +2207,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           context,
         );
         for (const pg of parents) {
-          const pk = objKey(pg);
+          const pk = reader.identity(pg);
           if (!seen.has(pk)) {
             seen.add(pk);
             all.push(pg);

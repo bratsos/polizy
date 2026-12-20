@@ -18,6 +18,7 @@ export type { ReadOnlyStorage };
  * storage, a point-in-time snapshot, or the in-memory `ReadCache` below.
  */
 export interface Reader<S extends SubjectType, O extends ObjectType> {
+  identity(value: { type: string; id: string }): string;
   findTuples(filter: Partial<InputTuple<S, O>>): Promise<StoredTuple<S, O>[]>;
   findSubjects(
     object: AnyObject<O>,
@@ -31,7 +32,8 @@ export interface Reader<S extends SubjectType, O extends ObjectType> {
   ): Promise<AnyObject<O>[]>;
 }
 
-const objKey = (o: { type: string; id: string }) => `${o.type}:${o.id}`;
+const objKey = (o: { type: string; id: string }) =>
+  JSON.stringify([o.type, o.id]);
 
 function matches<S extends SubjectType, O extends ObjectType>(
   t: StoredTuple<S, O>,
@@ -82,6 +84,27 @@ type CachedSet<S extends SubjectType, O extends ObjectType> = {
 export class ReadCache<S extends SubjectType, O extends ObjectType>
   implements Reader<S, O>
 {
+  private readonly variants = new Map<string, { type: string; id: string }[]>();
+
+  // A range read is filtered at the adapter, before matches() runs. Never
+  // reuse a narrower result for a different object with the same type and id.
+  identity(value: { type: string; id: string }): string {
+    const base = objKey(value);
+    if (
+      Object.keys(value).length === 2 &&
+      Object.hasOwn(value, "type") &&
+      Object.hasOwn(value, "id")
+    )
+      return base;
+    let bucket = this.variants.get(base);
+    if (!bucket) {
+      bucket = [];
+      this.variants.set(base, bucket);
+    }
+    const i = bucket.findIndex((existing) => deepEqual(existing, value));
+    return `${base}#${i === -1 ? bucket.push(value) - 1 : i}`;
+  }
+
   private readonly sets = new Map<string, Promise<CachedSet<S, O>>>();
   private readonly storage: ReadOnlyStorage<S, O>;
   /** Ephemeral, request-scoped tuples evaluated as if stored (read-your-writes). */
@@ -117,10 +140,13 @@ export class ReadCache<S extends SubjectType, O extends ObjectType>
     query: Partial<InputTuple<S, O>>;
   } {
     if (f.subject) {
-      const sKey = `s:${objKey(f.subject)}`;
+      const sKey = `s:${this.identity(f.subject)}`;
       if (this.sets.has(sKey)) return { key: sKey, query: {} };
       if (f.object)
-        return { key: `o:${objKey(f.object)}`, query: { object: f.object } };
+        return {
+          key: `o:${this.identity(f.object)}`,
+          query: { object: f.object },
+        };
       if (f.relation)
         return {
           key: `sr:${sKey}\u0000${f.relation}`,
@@ -129,7 +155,10 @@ export class ReadCache<S extends SubjectType, O extends ObjectType>
       return { key: sKey, query: { subject: f.subject } };
     }
     if (f.object)
-      return { key: `o:${objKey(f.object)}`, query: { object: f.object } };
+      return {
+        key: `o:${this.identity(f.object)}`,
+        query: { object: f.object },
+      };
     if (f.relation)
       return { key: `r:${f.relation}`, query: { relation: f.relation } };
     return { key: "*", query: {} };
@@ -203,7 +232,7 @@ export class ReadCache<S extends SubjectType, O extends ObjectType>
     for (const t of tuples) {
       if (options?.subjectType && t.subject.type !== options.subjectType)
         continue;
-      out.set(objKey(t.subject), t.subject as Subject<S>);
+      out.set(this.identity(t.subject), t.subject as Subject<S>);
     }
     return [...out.values()];
   }
@@ -220,7 +249,7 @@ export class ReadCache<S extends SubjectType, O extends ObjectType>
     const out = new Map<string, AnyObject<O>>();
     for (const t of tuples) {
       if (options?.objectType && t.object.type !== options.objectType) continue;
-      out.set(objKey(t.object), t.object as AnyObject<O>);
+      out.set(this.identity(t.object), t.object as AnyObject<O>);
     }
     return [...out.values()];
   }
