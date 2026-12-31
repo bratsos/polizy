@@ -3,12 +3,11 @@
  * dataset, and runs the benchmark suite — the same code the browser UI runs.
  *
  *   pnpm bench            # medium (~35k tuples)
- *   pnpm bench small      # ~7k
- *   pnpm bench large      # ~80k  (adds the broad-list bottleneck case)
+ *   pnpm bench small      # ~7k (includes broad-list)
+ *   pnpm bench large      # ~83k
  */
 import {
   bootDb,
-  countTuples,
   generate,
   handlesFor,
   makeAuthz,
@@ -73,15 +72,7 @@ async function main() {
   process.stdout.write(`${" ".repeat(60)}\r`);
 
   table(results);
-  console.log(
-    `\nTotal tuples in DB: ${(await countTuples(db)).toLocaleString()}`,
-  );
-  console.log(
-    "Takeaway: single check() stays ~constant regardless of table size;",
-  );
-  console.log(
-    "list operations scale with the reachable set, not the tuple count.\n",
-  );
+  await db.close();
 }
 
 main().catch((err) => {

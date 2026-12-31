@@ -55,6 +55,12 @@ jobs:
         run: pnpm build
         working-directory: packages/polizy
 
+      - name: Test PGlite adapters and example query paths
+        run: node --test examples/pglite-adapters.test.ts examples/pglite-storage/*.test.ts
+
+      - name: Type check example consumers
+        run: pnpm --filter 'example-*' typecheck
+
   # Runs the Prisma adapter against Prisma 8 (@prisma/orm-postgres) on PostgreSQL.
   prisma8:
     runs-on: ubuntu-latest

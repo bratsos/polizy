@@ -12,6 +12,7 @@
     "jsx": "react-jsx",
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "preserveSymlinks": true,
     "types": ["node", "vite/client"],
     "rootDirs": [".", "./.react-router/types"],
     "paths": {

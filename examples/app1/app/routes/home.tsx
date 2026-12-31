@@ -1,4 +1,4 @@
-import type { ExplainNode } from "polizy";
+import type { ExplainNode, StoredTuple } from "polizy";
 import {
   type ClientActionFunctionArgs,
   type ClientLoaderFunctionArgs,
@@ -17,6 +17,7 @@ import {
   everyone,
   FIELD_CONTENT,
   getDb,
+  makeAuthz,
   resetWorld,
 } from "../lib/db.client";
 
@@ -109,50 +110,27 @@ const parseTarget = (key: string): { type: ObjType; id: string } => {
   return { type: type as ObjType, id };
 };
 
-const toRow = (t: {
-  id: string;
-  subjectType: string;
-  subjectId: string;
-  relation: string;
-  objectType: string;
-  objectId: string;
-  condition: unknown;
-}): TupleRow => ({
+const toRow = (t: StoredTuple): TupleRow => ({
   id: t.id,
-  subjectType: t.subjectType,
-  subjectId: t.subjectId,
+  subjectType: t.subject.type,
+  subjectId: t.subject.id,
   relation: t.relation,
-  objectType: t.objectType,
-  objectId: t.objectId,
+  objectType: t.object.type,
+  objectId: t.object.id,
   condition: t.condition ? JSON.stringify(t.condition) : null,
 });
-
-type DbTuple = {
-  id: string;
-  subject_type: string;
-  subject_id: string;
-  relation: string;
-  object_type: string;
-  object_id: string;
-  condition: unknown;
-};
-
-const rowToTuple = (r: DbTuple) =>
-  toRow({
-    id: r.id,
-    subjectType: r.subject_type,
-    subjectId: r.subject_id,
-    relation: r.relation,
-    objectType: r.object_type,
-    objectId: r.object_id,
-    condition: r.condition,
-  });
 
 export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
   // The whole authorization story runs right here in the browser: a real
   // Postgres (PGlite) in this visitor's IndexedDB, with the polizy engine on
   // top. Nothing is shared with anyone else.
-  const { db, authz: engine } = await getDb();
+  const { db } = await getDb();
+  // This tiny demo displays every grant. Capture the preload on a
+  // loader-local adapter, so the inspector shows the same data as checks.
+  let allTuples: TupleRow[] = [];
+  const engine = makeAuthz(db, (rows) => {
+    allTuples = rows.map(toRow);
+  });
 
   const url = new URL(request.url);
   const persona = USERS.includes(url.searchParams.get("as") ?? "")
@@ -167,22 +145,18 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
 
   const who = { type: "user" as const, id: persona };
 
-  const [usersRes, foldersRes, docsRes, teamsRes, tuplesRes] =
-    await Promise.all([
-      db.query<{ id: string; name: string }>(
-        "SELECT id, name FROM users ORDER BY id",
-      ),
-      db.query<{ id: string; name: string }>(
-        "SELECT id, name FROM folders ORDER BY name",
-      ),
-      db.query<{ id: string; title: string }>(
-        "SELECT id, title FROM documents ORDER BY title",
-      ),
-      db.query<{ id: string; name: string }>(
-        "SELECT id, name FROM teams ORDER BY name",
-      ),
-      db.query<DbTuple>("SELECT * FROM polizy_tuple ORDER BY created_at, id"),
-    ]);
+  const [usersRes, resources] = await Promise.all([
+    db.query<{ id: string; name: string }>(
+      "SELECT id, name FROM users ORDER BY id",
+    ),
+    db.query<{ type: ObjType; id: string; name: string }>(
+      `SELECT type, id, name FROM (
+          SELECT 1 AS sort, 'folder' AS type, id, name FROM folders
+          UNION ALL SELECT 2, 'document', id, title FROM documents
+          UNION ALL SELECT 3, 'team', id, name FROM teams
+        ) AS resources ORDER BY sort, name, id`,
+    ),
+  ]);
 
   // Run the whole page's read checks in ONE read scope: every check / checkMany
   // / explain / listSubjects below shares a single reader, and `preload` loads
@@ -192,54 +166,40 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
     async (authz) => {
       // Hierarchy edges (document -> folder) come straight from the `parent` tuples.
       const parentOf = new Map<string, string>();
-      for (const t of tuplesRes.rows) {
+      for (const t of allTuples) {
         if (t.relation === "parent") {
           parentOf.set(
-            keyOf(t.subject_type, t.subject_id),
-            keyOf(t.object_type, t.object_id),
+            keyOf(t.subjectType, t.subjectId),
+            keyOf(t.objectType, t.objectId),
           );
         }
       }
 
-      const raw: Array<{ type: ObjType; id: string; name: string }> = [
-        ...foldersRes.rows.map((f) => ({
-          type: "folder" as const,
-          id: f.id,
-          name: f.name,
-        })),
-        ...docsRes.rows.map((d) => ({
-          type: "document" as const,
-          id: d.id,
-          name: d.title,
-        })),
-        ...teamsRes.rows.map((t) => ({
-          type: "team" as const,
-          id: t.id,
-          name: t.name,
-        })),
-      ];
-
-      // For each resource, ask polizy which actions this persona can perform.
-      // `checkMany` answers all five in one call and correctly expands public
-      // (wildcard) grants — which is why we don't use `listAccessibleObjects` here.
-      const entities: Entity[] = await Promise.all(
-        raw.map(async (e): Promise<Entity> => {
-          const target = { type: e.type, id: e.id };
-          const results = await authz.checkMany(
-            ACTIONS.map((a) => ({ who, canThey: a, onWhat: target, context })),
-          );
-          const actions = ACTIONS.filter((_, i) => results[i]);
-          return {
-            key: keyOf(e.type, e.id),
-            type: e.type,
-            id: e.id,
-            name: e.name,
-            parentKey: parentOf.get(keyOf(e.type, e.id)),
-            actions,
-            accessible: actions.includes("view"),
-          };
-        }),
+      // One batch for all rows and actions, including explicit field and
+      // wildcard grants. Checks keep the caller's context.
+      const decisions = await authz.checkMany(
+        resources.rows.flatMap(({ type, id }) =>
+          ACTIONS.map((canThey) => ({
+            who,
+            canThey,
+            onWhat: { type, id },
+            context,
+          })),
+        ),
       );
+      const entities = resources.rows.map((e, index): Entity => {
+        const actions = ACTIONS.filter(
+          (_, i) => decisions[index * ACTIONS.length + i],
+        );
+        const key = keyOf(e.type, e.id);
+        return {
+          ...e,
+          key,
+          parentKey: parentOf.get(key),
+          actions,
+          accessible: actions.includes("view"),
+        };
+      });
 
       // --- opened resource detail ---
       let opened: Opened | null = null;
@@ -247,12 +207,7 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
         const { type, id } = parseTarget(openKey);
         const ent = entities.find((e) => e.key === openKey);
         if (ent) {
-          const canView = await authz.check({
-            who,
-            canThey: "view",
-            onWhat: { type, id },
-            context,
-          });
+          const canView = ent.accessible;
           const base: Opened = {
             key: openKey,
             type,
@@ -276,20 +231,20 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
             const fieldIds = Object.keys(FIELD_CONTENT).filter(
               (fid) => baseId(fid) === id,
             );
-            base.fields = await Promise.all(
-              fieldIds.map(async (fid): Promise<DocField> => {
-                const canViewField = await authz.check({
-                  who,
-                  canThey: "view",
-                  onWhat: { type: "document", id: fid },
-                  context,
-                });
-                return {
-                  id: fid,
-                  field: fid.slice(id.length + 1),
-                  canView: canViewField,
-                  content: canViewField ? (FIELD_CONTENT[fid] ?? null) : null,
-                };
+            const fields = await authz.checkMany(
+              fieldIds.map((fid) => ({
+                who,
+                canThey: "view",
+                onWhat: { type: "document", id: fid },
+                context,
+              })),
+            );
+            base.fields = fieldIds.map(
+              (fid, i): DocField => ({
+                id: fid,
+                field: fid.slice(id.length + 1),
+                canView: fields[i] ?? false,
+                content: fields[i] ? (FIELD_CONTENT[fid] ?? null) : null,
               }),
             );
           } else if (type === "folder") {
@@ -305,16 +260,16 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
             const names = new Map(
               usersRes.rows.map((u) => [u.id, u.name] as const),
             );
-            base.members = tuplesRes.rows
+            base.members = allTuples
               .filter(
                 (t) =>
                   t.relation === "member" &&
-                  t.object_type === "team" &&
-                  t.object_id === id,
+                  t.objectType === "team" &&
+                  t.objectId === id,
               )
               .map((t) => ({
-                id: t.subject_id,
-                name: names.get(t.subject_id) ?? t.subject_id,
+                id: t.subjectId,
+                name: names.get(t.subjectId) ?? t.subjectId,
               }));
           }
           opened = base;
@@ -337,23 +292,31 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
         });
 
         // checkMany(): a users × actions matrix for this resource.
-        const matrix = await Promise.all(
-          USERS.map(async (u) => {
-            const results = await authz.checkMany(
-              ACTIONS.map((a) => ({
-                who: { type: "user" as const, id: u },
-                canThey: a,
-                onWhat: target,
-                context,
-              })),
-            );
-            const actions: Record<string, boolean> = {};
-            ACTIONS.forEach((a, i) => {
-              actions[a] = results[i] ?? false;
-            });
-            return { user: u, actions };
-          }),
+        const usersToCheck = USERS.filter((u) => u !== persona || !ent);
+        const matrixDecisions = await authz.checkMany(
+          usersToCheck.flatMap((u) =>
+            ACTIONS.map((canThey) => ({
+              who: { type: "user" as const, id: u },
+              canThey,
+              onWhat: target,
+              context,
+            })),
+          ),
         );
+        const matrix = usersToCheck.map((user, index) => {
+          const actions: Record<string, boolean> = {};
+          ACTIONS.forEach((a, i) => {
+            actions[a] = matrixDecisions[index * ACTIONS.length + i] ?? false;
+          });
+          return { user, actions };
+        });
+        if (ent)
+          matrix.splice(USERS.indexOf(persona), 0, {
+            user: persona,
+            actions: Object.fromEntries(
+              ACTIONS.map((a) => [a, ent.actions.includes(a)]),
+            ),
+          });
 
         // listSubjects(): the reverse question — who can view / edit this?
         const [whoCanView, whoCanEdit] = await Promise.all([
@@ -379,17 +342,15 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
         let ancestor =
           parentOf.get(keyOf(type, baseId(id))) ??
           parentOf.get(keyOf(type, id));
-        while (ancestor) {
+        while (ancestor && !relevant.has(ancestor)) {
           relevant.add(ancestor);
           ancestor = parentOf.get(ancestor);
         }
-        const tuples = tuplesRes.rows
-          .filter(
-            (t) =>
-              relevant.has(keyOf(t.object_type, t.object_id)) ||
-              (t.subject_type === type && t.subject_id === baseId(id)),
-          )
-          .map(rowToTuple);
+        const tuples = allTuples.filter(
+          (t) =>
+            relevant.has(keyOf(t.objectType, t.objectId)) ||
+            (t.subjectType === type && t.subjectId === baseId(id)),
+        );
 
         inspect = {
           action: inspectAction,
@@ -410,7 +371,7 @@ export async function clientLoader({ request }: ClientLoaderFunctionArgs) {
         entities,
         opened,
         inspect,
-        allTuples: tuplesRes.rows.map(rowToTuple),
+        allTuples,
       });
     },
     { preload: true },
@@ -432,6 +393,17 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
   // The acting subject — every check below asks "can THIS user do X?".
   const me = { type: "user" as const, id: actingUserId };
 
+  // Conferring or removing ownership requires a second permission.
+  // Both questions share one reader and all overlapping database reads.
+  const sharingRights = (
+    onWhat: { type: ObjType; id: string },
+    owner: boolean,
+  ) =>
+    authz.checkMany([
+      { who: me, canThey: "share", onWhat },
+      ...(owner ? [{ who: me, canThey: "delete" as const, onWhat }] : []),
+    ]);
+
   try {
     switch (intent) {
       case "createDocument":
@@ -441,37 +413,36 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
         if (!name) return fail("A name is required.");
         const id = slug(name);
         if (!id) return fail("Name produced an empty id.");
-        if (intent === "createDocument") {
-          await db.query(
-            "INSERT INTO documents (id, title, content) VALUES ($1, $2, $3)",
-            [id, name, `# ${name}\n\n`],
-          );
-          await authz.allow({
+        // Commit the new resource and its ownership together.
+        const type =
+          intent === "createDocument"
+            ? "document"
+            : intent === "createFolder"
+              ? "folder"
+              : "team";
+        await db.transaction(async (tx) => {
+          if (type === "document") {
+            await tx.query(
+              "INSERT INTO documents (id, title, content) VALUES ($1, $2, $3)",
+              [id, name, `# ${name}\n\n`],
+            );
+          } else if (type === "folder") {
+            await tx.query("INSERT INTO folders (id, name) VALUES ($1, $2)", [
+              id,
+              name,
+            ]);
+          } else {
+            await tx.query("INSERT INTO teams (id, name) VALUES ($1, $2)", [
+              id,
+              name,
+            ]);
+          }
+          await makeAuthz(tx).allow({
             who: me,
             toBe: "owner",
-            onWhat: { type: "document", id },
+            onWhat: { type, id },
           });
-        } else if (intent === "createFolder") {
-          await db.query("INSERT INTO folders (id, name) VALUES ($1, $2)", [
-            id,
-            name,
-          ]);
-          await authz.allow({
-            who: me,
-            toBe: "owner",
-            onWhat: { type: "folder", id },
-          });
-        } else {
-          await db.query("INSERT INTO teams (id, name) VALUES ($1, $2)", [
-            id,
-            name,
-          ]);
-          await authz.allow({
-            who: me,
-            toBe: "owner",
-            onWhat: { type: "team", id },
-          });
-        }
+        });
         return ok(
           `Created ${intent.replace("create", "").toLowerCase()} "${name}". You are its owner.`,
         );
@@ -488,14 +459,12 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
           relation !== "owner"
         )
           return fail("Role must be viewer, editor, or owner.");
-        // Enforce: you can only share what you can `share`.
-        if (!(await authz.check({ who: me, canThey: "share", onWhat: target })))
-          return fail(`${actingUserId} can't share this.`, 403);
-        // Conferring ownership is a transfer — only an owner may do it.
-        if (
-          relation === "owner" &&
-          !(await authz.check({ who: me, canThey: "delete", onWhat: target }))
-        )
+        const [canShare, canTransfer] = await sharingRights(
+          target,
+          relation === "owner",
+        );
+        if (!canShare) return fail(`${actingUserId} can't share this.`, 403);
+        if (relation === "owner" && !canTransfer)
           return fail("Only an owner can grant ownership.", 403);
         await authz.allow({
           who: { type: "user", id: targetUserId },
@@ -591,9 +560,12 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
       case "setParent": {
         const child = parseTarget(str(fd, "childKey"));
         const parent = parseTarget(str(fd, "parentKey"));
-        if (!(await authz.check({ who: me, canThey: "edit", onWhat: child })))
-          return fail(`${actingUserId} can't move this.`, 403);
-        if (!(await authz.check({ who: me, canThey: "edit", onWhat: parent })))
+        const [canMove, canFile] = await authz.checkMany([
+          { who: me, canThey: "edit", onWhat: child },
+          { who: me, canThey: "edit", onWhat: parent },
+        ]);
+        if (!canMove) return fail(`${actingUserId} can't move this.`, 403);
+        if (!canFile)
           return fail(`${actingUserId} can't file into that folder.`, 403);
         await authz.setParent({ child, parent });
         return ok(`Moved ${child.id} into ${parent.id}.`);
@@ -623,9 +595,10 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
             : target.type === "folder"
               ? "folders"
               : "teams";
-        await db.query(`DELETE FROM ${table} WHERE id = $1`, [target.id]);
-        // Clean up every tuple that referenced the object.
-        await authz.disallowAllMatching({ onWhat: target });
+        await db.transaction(async (tx) => {
+          await tx.query(`DELETE FROM ${table} WHERE id = $1`, [target.id]);
+          await makeAuthz(tx).disallowAllMatching({ onWhat: target });
+        });
         return redirect(`/?as=${actingUserId}`);
       }
 
@@ -634,15 +607,16 @@ export async function clientAction({ request }: ClientActionFunctionArgs) {
           type: str(fd, "objectType") as ObjType,
           id: str(fd, "objectId"),
         };
-        if (!(await authz.check({ who: me, canThey: "share", onWhat })))
+        const was = str(fd, "relation");
+        const [canShare, canTransfer] = await sharingRights(
+          onWhat,
+          was === "owner",
+        );
+        if (!canShare)
           return fail(`${actingUserId} can't change sharing here.`, 403);
         const subjectType = str(fd, "subjectType") as "user" | "team";
         const subjectId = str(fd, "subjectId");
-        const was = str(fd, "relation");
-        if (
-          was === "owner" &&
-          !(await authz.check({ who: me, canThey: "delete", onWhat }))
-        )
+        if (was === "owner" && !canTransfer)
           return fail("Only an owner can revoke an ownership grant.", 403);
         await authz.disallowAllMatching({
           who: { type: subjectType, id: subjectId },

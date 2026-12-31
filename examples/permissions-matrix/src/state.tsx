@@ -61,7 +61,11 @@ export function StoreProvider({
         store,
         workspaceId,
         workspaces: SEED.workspaces.map((w) => ({ id: w.id, name: w.name })),
-        setWorkspaceId,
+        setWorkspaceId: (id) => {
+          if (id === workspaceId) return;
+          setSnapshot(null);
+          setWorkspaceId(id);
+        },
         snapshot,
         mutate,
       }}

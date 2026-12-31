@@ -28,17 +28,16 @@ export function AccessTester() {
   // Re-run the check whenever inputs change — and whenever the underlying data
   // changes (a toggle/assignment elsewhere can flip this decision), tracked via
   // the `snapshot` reference.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: snapshot is an intentional re-check trigger
   useEffect(() => {
-    if (!userId) return;
+    setResult(null);
+    if (!userId || !snapshot) return;
     let active = true;
-    const booking = target || undefined;
-    Promise.all([
-      store.check(workspaceId, userId, action, booking),
-      store.explain(workspaceId, userId, action, booking),
-    ]).then(([allowed, why]) => {
-      if (active) setResult({ allowed, steps: describeExplain(why) });
-    });
+    const booking = snapshot.bookings.find((b) => b.id === target)?.id;
+    store
+      .inspect(workspaceId, userId, action, booking)
+      .then(([allowed, why]) => {
+        if (active) setResult({ allowed, steps: describeExplain(why) });
+      });
     return () => {
       active = false;
     };

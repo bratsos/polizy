@@ -1,7 +1,6 @@
 import type { PGlite } from "@electric-sql/pglite";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
-  countTuples,
   generate,
   handlesFor,
   makeAuthz,
@@ -50,16 +49,12 @@ export function App({ db }: { db: PGlite }) {
   // "deny" here so a pathological dataset never aborts the run.
   const authz = useMemo(() => makeAuthz(db, "deny"), [db]);
   const [scale, setScale] = useState<Scale>("medium");
-  const [tupleCount, setTupleCount] = useState<number | null>(null);
+  const [tupleCount, setTupleCount] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState(0);
   const [includeBroad, setIncludeBroad] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const [results, setResults] = useState<BenchResult[]>([]);
-
-  useEffect(() => {
-    countTuples(db).then(setTupleCount);
-  }, [db]);
 
   const yieldToPaint = () => new Promise((r) => setTimeout(r, 0));
 
@@ -88,7 +83,7 @@ export function App({ db }: { db: PGlite }) {
   };
 
   const busy = generating || running !== null;
-  const hasData = (tupleCount ?? 0) > 0;
+  const hasData = tupleCount > 0;
 
   return (
     <div className="mx-auto max-w-5xl px-5 py-10 sm:px-8">
@@ -114,9 +109,7 @@ export function App({ db }: { db: PGlite }) {
             subtitle="A docs / folders / teams graph: direct grants, nested groups, deep hierarchy"
             action={
               <Badge tone={hasData ? "indigo" : "slate"}>
-                {tupleCount === null
-                  ? "…"
-                  : `${tupleCount.toLocaleString()} tuples`}
+                {tupleCount.toLocaleString()} tuples
               </Badge>
             }
           />
@@ -129,7 +122,13 @@ export function App({ db }: { db: PGlite }) {
                     key={s.id}
                     type="button"
                     disabled={busy}
-                    onClick={() => setScale(s.id)}
+                    onClick={() => {
+                      if (!active) {
+                        setScale(s.id);
+                        setTupleCount(0);
+                        setResults([]);
+                      }
+                    }}
                     className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-40 ${
                       active
                         ? "bg-indigo-600 text-white shadow-sm"
@@ -263,27 +262,26 @@ export function App({ db }: { db: PGlite }) {
             </p>
             <ul className="list-inside list-disc space-y-1">
               <li>
-                <span className="font-medium">check()</span> stays ~constant (a
-                few ms) as the dataset grows — it touches only the query's
-                subgraph, not the whole table.
+                <span className="font-medium">check()</span> follows the
+                relevant grants, groups and parents. More edges along the path
+                can make a check slower.
               </li>
               <li>
-                <span className="font-medium">checkMany()</span> beats N
-                separate checks by sharing one read pass.
+                <span className="font-medium">checkMany()</span> shares reads
+                and batches compatible lookups. Compare its throughput with
+                separate checks.
               </li>
               <li>
-                <span className="font-medium">listSubjects</span> /{" "}
-                <span className="font-medium">listAccessibleObjects</span> are
-                now near-linear and sub-second even at 83k tuples — reverse
-                expansion / single-pass derivation (both depth modes) compute
-                the answer directly instead of a check per candidate, and the
-                adapter indexes both read paths.
+                <span className="font-medium">listSubjects</span> and{" "}
+                <span className="font-medium">listAccessibleObjects</span>{" "}
+                traverse the reachable graph. Try a broad list to see the cost
+                of a large result.
               </li>
               <li>
-                <span className="font-medium">readScope + preload</span> loads
-                the whole tuple set up front — useful for remote/slow stores;
-                with a properly indexed local store the direct path is already
-                fast.
+                <span className="font-medium">readScope + preload</span> reads
+                the entire table and indexes it in memory. Compare this cost
+                against fetching only the required ranges before using it in
+                your application.
               </li>
             </ul>
           </div>
