@@ -34,10 +34,7 @@ const authz = new AuthSystem({
 });
 ```
 
-> **One group relation vs. many.** With a single `group` relation (as above),
-> `addMember`/`removeMember` infer it. If you declare more than one group
-> relation, every member write/remove must pass `as: "<relation>"` or it throws
-> a `SchemaError`. See [Multiple Group Relations](#multiple-group-relations).
+> `addMember` and `removeMember` infer the sole eligible group relation. The role scaffold excludes `assignee` from inference. With several eligible relations pass `as` or configure `defaultGroupRelation`. See [Multiple Group Relations](#multiple-group-relations).
 
 ## Basic Group Pattern
 
@@ -146,7 +143,7 @@ await authz.removeMember({
   group: { type: "team", id: "engineering" }
 });
 
-// User immediately loses inherited permissions
+// This membership no longer grants access. Other paths may remain.
 const canView = await authz.check({
   who: { type: "user", id: "charlie" },
   canThey: "view",
@@ -206,42 +203,20 @@ async function onboardUser(
   const user = { type: "user", id: userId };
   const team = { type: "team", id: teamId };
 
-  // Add to team
-  await authz.addMember({ member: user, group: team });
-
-  // If admin, also grant direct admin role on team
-  if (role === "admin") {
-    await authz.allow({
-      who: user,
-      toBe: "admin",
-      onWhat: team
-    });
-  }
+  await authz.allowMany([
+    { who: user, toBe: "member", onWhat: team },
+    ...(role === "admin" ? [{ who: user, toBe: "admin" as const, onWhat: team }] : []),
+  ]);
 }
 ```
 
 ### Offboarding User
 
+For account-wide offboarding, remove the user's outgoing tuples in one call. This includes direct grants, group memberships and role assignments. A wildcard grant can still authorize that subject type. Disable the account in the application as well. If the user leaves just one tenant, target that tenant's memberships and direct grants explicitly.
+
 ```typescript
 async function offboardUser(userId: string) {
-  const user = { type: "user", id: userId };
-
-  // Get all groups user is in
-  const groupTuples = await authz.listTuples({
-    subject: user,
-    relation: "member"
-  });
-
-  // Remove from all groups
-  for (const tuple of groupTuples) {
-    await authz.removeMember({
-      member: user,
-      group: tuple.object
-    });
-  }
-
-  // Also remove direct permissions
-  await authz.disallowAllMatching({ who: user });
+  return authz.disallowAllMatching({ who: { type: "user", id: userId } });
 }
 ```
 
@@ -300,9 +275,8 @@ await authz.allow({
 
 ## Multiple Group Relations
 
-0.3.0 supports more than one group relation (e.g. `member` for teams and
-`orgMember` for organizations). When a schema declares more than one, the member
-APIs can't guess which to use, so pass `as`:
+A schema can declare several group relations, such as `member` for teams and
+`orgMember` for organizations. Pass `as` or configure `defaultGroupRelation` to disambiguate.
 
 ```typescript
 const schema = defineSchema({
@@ -314,7 +288,7 @@ const schema = defineSchema({
   actionToRelations: { view: ["viewer"] },
 });
 
-// `as` is required for every member write/remove
+// Select the membership relation on each write and removal.
 await authz.addMember({
   member: { type: "user", id: "alice" },
   group: { type: "team", id: "engineering" },
@@ -349,8 +323,7 @@ const authz = new AuthSystem({
 });
 ```
 
-> Checks memoize within a single `check()` call, so wide/deep group graphs
-> resolve in roughly linear time and shared subgraphs aren't re-traversed.
+> `check()` reuses stable results for shared subgraphs. Deep paths can still require sequential reads.
 
 ### Deep Nesting Warning
 
@@ -370,7 +343,7 @@ That's 5 levels. Each check must traverse all levels.
 ### Detecting Depth Issues
 
 By default (`maxDepthBehavior: "throw"`), exceeding `defaultCheckDepth` throws.
-Set `maxDepthBehavior: "deny"` to get the old silent-`false` behavior instead.
+Set `maxDepthBehavior: "deny"` to reject paths that exceed the depth limit.
 
 ```typescript
 import { MaxDepthExceededError } from "polizy";

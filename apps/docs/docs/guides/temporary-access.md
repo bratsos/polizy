@@ -21,7 +21,7 @@ In polizy, database tuples are **idempotent** on the `(subject, relation, object
 
 If you grant a user `viewer` access to a document unconditionally, and then try to grant them a temporary `viewer` access to the same document, the new grant will **overwrite** the standing one instead of creating a second record.
 
-To allow both standing and temporary access to coexist, you must model them as **distinct relations** in your schema.
+Omitting `when` on a re-grant preserves the stored condition. Supplying `when` replaces the entire condition. To allow both standing and temporary access to coexist, you must model them as **distinct relations** in your schema.
 
 ### 1. Configure the schema
 
@@ -60,24 +60,25 @@ const authz = new AuthSystem({
   schema,
 });
 
-const document = { type: "document", id: "confidential-plan" };
-const user = { type: "user", id: "bob" };
+const doc = { type: "document", id: "confidential-plan" } as const;
+const user = { type: "user", id: "bob" } as const;
 
 // Grant access that expires in 1 hour
 await authz.allow({
   who: user,
   toBe: "temp_viewer",
-  onWhat: document,
+  onWhat: doc,
   when: {
     validUntil: new Date(Date.now() + 60 * 60 * 1000), // 1 hour from now
   },
 });
 
-// Grant access that starts tomorrow and lasts for 2 days
+// Replace that window with 2 days starting tomorrow.
+// If both calls run, Bob loses access until tomorrow.
 await authz.allow({
   who: user,
   toBe: "temp_viewer",
-  onWhat: document,
+  onWhat: doc,
   when: {
     validSince: new Date(Date.now() + 24 * 60 * 60 * 1000), // Starts in 24h
     validUntil: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000), // Ends in 3 days
@@ -95,7 +96,7 @@ When you call `check`, polizy automatically evaluates the system's current time 
 const canView = await authz.check({
   who: user,
   canThey: "view",
-  onWhat: document,
+  onWhat: doc,
 });
 
 console.log(canView); 

@@ -29,7 +29,7 @@ export function App() {
           <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-500">
             RoleRegistry
           </code>{" "}
-          over an in-memory adapter, running entirely in your browser.
+          over PGlite, persisted in this browser’s IndexedDB.
         </footer>
       </div>
     </div>

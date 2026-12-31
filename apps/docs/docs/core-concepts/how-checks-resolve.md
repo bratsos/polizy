@@ -51,7 +51,7 @@ Finally, polizy looks "up" the resource hierarchy to see if the object inherits 
 Searching a relationship graph can quickly become expensive, especially with large teams and deep folder structures. polizy implements several safety nets and optimizations to keep checks fast and predictable:
 
 ### Memoization
-To prevent redundant database queries and CPU cycles, polizy uses per-check memoization. If the traversal visits the same group or folder multiple times along different paths, it retrieves the already-resolved result from memory instead of executing a new lookup.
+The reader reuses matching tuple lookups within an operation. The resolver can also reuse a decision when the context, path and remaining depth allow it. Use `checkMany` for a page of known IDs so concurrent checks can share lookups and compatible adapters can fetch multiple IDs per query. See [performance guidance](../performance/overview.md).
 
 ### Cycle Safety
 In complex systems, relationships can accidentally become cyclical (e.g., `team:A` is a member of `team:B`, which is a member of `team:A`). If a traversal loop is detected, polizy cuts off the path immediately and treats the loop as yielding no access, preventing infinite recursion.

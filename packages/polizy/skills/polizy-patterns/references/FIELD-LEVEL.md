@@ -36,7 +36,7 @@ they don't subtract from it.
 
 ## Schema Setup (opt-in)
 
-**Field-level ids are opt-in in 0.3.0.** List every object type that uses field
+**Field-level ids are opt-in.** List every object type that uses field
 ids in `fieldLevelObjects`. Types you don't list never split on the separator,
 so ids that naturally contain `#` can't accidentally inherit access.
 
@@ -64,8 +64,7 @@ const authz = new AuthSystem({
 ```
 
 If a type is **not** in `fieldLevelObjects`, an id like `emp123#salary` is treated
-as a literal opaque id — no base fallback. If you relied on `#` inheritance in
-0.2.x and earlier and don't add the type here, those checks now return `false`.
+as a literal opaque ID with no base fallback.
 
 ## Basic Field-Level Pattern
 
@@ -189,112 +188,37 @@ await authz.allow({
 
 ### API Handler with Field Filtering
 
-Because a base grant authorizes every field, check **each field independently**
-rather than gating on the base record (which would let a base-holder see all of
-them — that's intended; the redaction below is for subjects who only hold
-specific fields):
+A base grant authorizes every field. For partial access, check an explicit list of allowed response fields in one batch. Fetch only approved columns so newly added sensitive fields stay private by default.
 
 ```typescript
 async function getEmployee(requesterId: string, employeeId: string) {
-  const requester = { type: "user", id: requesterId };
-
-  // Fields the endpoint can return
-  const allFields = ["name", "title", "email", "salary", "ssn", "bankAccount"];
-
-  // Get full record from database
-  const data = await db.employees.findUnique({ where: { id: employeeId } });
-
-  // Check every field — base-holders pass them all, field-grantees pass a subset
-  const checks = await authz.checkMany(
-    allFields.map((field) => ({
-      who: requester,
-      canThey: "view",
-      onWhat: { type: "employee", id: `${employeeId}#${field}` }
-    }))
-  );
-
-  allFields.forEach((field, i) => {
-    if (!checks[i]) delete (data as Record<string, unknown>)[field];
-  });
-
-  // No fields visible at all → 403
-  if (allFields.every((_, i) => !checks[i])) {
-    throw new ForbiddenError("Cannot view this employee");
-  }
-
-  return data;
+  const who = { type: "user" as const, id: requesterId };
+  const fields = ["name", "title", "email", "salary", "ssn", "bankAccount"] as const;
+  const checks = await authz.checkMany(fields.map(field => ({
+    who,
+    canThey: "view" as const,
+    onWhat: { type: "employee" as const, id: `${employeeId}#${field}` },
+  })));
+  const visible = fields.filter((_, i) => checks[i]);
+  if (!visible.length) throw new ForbiddenError("Cannot view this employee");
+  const select = Object.fromEntries(visible.map(field => [field, true]));
+  return db.employees.findUnique({ where: { id: employeeId }, select });
 }
 ```
 
-### Batched Field Check
+### Edit handler with field validation
 
-Use `checkMany` to resolve every field in one call (no N+1 loop):
-
-```typescript
-async function getEmployeeWithPermissions(requesterId: string, employeeId: string) {
-  const requester = { type: "user", id: requesterId };
-
-  // Get data
-  const data = await db.employees.findUnique({ where: { id: employeeId } });
-
-  const sensitiveFields = ["salary", "ssn", "bankAccount"];
-
-  // One batched call instead of N checks
-  const results = await authz.checkMany(
-    sensitiveFields.map((field) => ({
-      who: requester,
-      canThey: "view",
-      onWhat: { type: "employee", id: `${employeeId}#${field}` }
-    }))
-  );
-
-  // Build permissions map
-  const fieldPermissions: Record<string, boolean> = {};
-  sensitiveFields.forEach((field, i) => {
-    fieldPermissions[field] = results[i];
-    if (!results[i]) delete (data as Record<string, unknown>)[field];
-  });
-
-  return { data, fieldPermissions };
-}
-```
-
-### Edit Handler with Field Validation
+Validate the payload against a strict allowlist before constructing field IDs. Reject unknown fields and validate each field's value. Batch all checks and reject the update if any one is denied.
 
 ```typescript
-async function updateEmployee(
-  requesterId: string,
-  employeeId: string,
-  updates: Partial<Employee>
-) {
-  const requester = { type: "user", id: requesterId };
-
-  // Check which fields are being updated
-  const sensitiveFields = ["salary", "ssn", "bankAccount"];
-  const updatingFields = Object.keys(updates);
-
-  for (const field of updatingFields) {
-    // Determine if field is sensitive
-    const isSensitive = sensitiveFields.includes(field);
-    const objectId = isSensitive ? `${employeeId}#${field}` : employeeId;
-
-    const canEdit = await authz.check({
-      who: requester,
-      canThey: "edit",
-      onWhat: { type: "employee", id: objectId }
-    });
-
-    if (!canEdit) {
-      throw new ForbiddenError(`Cannot edit field: ${field}`);
-    }
-  }
-
-  // All checks passed, perform update
-  return db.employees.update({
-    where: { id: employeeId },
-    data: updates
-  });
-}
+const fields = Object.keys(validatedUpdates);
+const editable = await authz.checkMany(fields.map(field => ({
+  who: requester,
+  canThey: "edit" as const,
+  onWhat: { type: "employee" as const, id: `${employeeId}#${field}` },
+})));
+if (!fields.length || !editable.every(Boolean)) throw new ForbiddenError();
+await db.employees.update({ where: { id: employeeId }, data: validatedUpdates });
 ```
 
 ## Common Scenarios
@@ -310,23 +234,14 @@ const employeeId = "emp123";
 const employee = { type: "employee", id: employeeId };
 const nonSalaryFields = ["name", "title", "email", "department"];
 
-// Employee can view own non-salary fields (NOT the base record)
-for (const field of nonSalaryFields) {
-  await authz.allow({
-    who: { type: "user", id: employeeId },
-    toBe: "viewer",
-    onWhat: { type: "employee", id: `${employeeId}#${field}` }
-  });
-}
-
-// Manager can view the same non-salary fields for a team member
-for (const field of nonSalaryFields) {
-  await authz.allow({
-    who: { type: "user", id: "manager1" },
-    toBe: "viewer",
-    onWhat: { type: "employee", id: `${employeeId}#${field}` }
-  });
-}
+// Grant the employee and manager the same non-salary fields.
+await authz.allowMany([employeeId, "manager1"].flatMap(id =>
+  nonSalaryFields.map(field => ({
+    who: { type: "user" as const, id },
+    toBe: "viewer" as const,
+    onWhat: { type: "employee" as const, id: `${employeeId}#${field}` },
+  })),
+));
 
 // HR can view everything — a single base grant covers salary and every field
 await authz.allow({
@@ -474,7 +389,7 @@ return { employee: data };
 
 ### Don't: Grant the base record to subjects who shouldn't see every field
 
-In 0.3.0 a base grant authorizes **all** fields. Granting the base "to be safe"
+A base grant authorizes **all** fields. Granting the base "to be safe"
 silently exposes salary/PII.
 
 ```typescript
@@ -483,11 +398,11 @@ await authz.allow({ who: employee, toBe: "viewer", onWhat: { type: "employee", i
 await authz.check({ who: employee, canThey: "view",
   onWhat: { type: "employee", id: `${id}#salary` } }); // true — leaked!
 
-// ✅ Good - grant only the fields they may see; never the base
-for (const field of ["name", "title", "email"]) {
-  await authz.allow({ who: employee, toBe: "viewer",
-    onWhat: { type: "employee", id: `${id}#${field}` } });
-}
+// For a user without a base grant, grant only the intended fields.
+await authz.allowMany(["name", "title", "email"].map(field => ({
+  who: employee, toBe: "viewer" as const,
+  onWhat: { type: "employee" as const, id: `${id}#${field}` },
+})));
 ```
 
 ### Don't: Forget to declare `fieldLevelObjects`

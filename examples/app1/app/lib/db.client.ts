@@ -1,6 +1,10 @@
 import { PGlite } from "@electric-sql/pglite";
-import { AuthSystem, defineSchema, everyone } from "polizy";
-import { createPGliteAdapter, POLIZY_TUPLE_DDL } from "./pglite-adapter";
+import {
+  type Connection,
+  createPGliteAdapter,
+  POLIZY_TUPLE_DDL,
+} from "example-pglite-storage";
+import { AuthSystem, defineSchema, everyone, type StoredTuple } from "polizy";
 
 /**
  * THE AUTHORIZATION MODEL
@@ -68,13 +72,16 @@ export async function migrate(db: PGlite): Promise<void> {
 }
 
 /** Wire the polizy engine to this database via the PGlite storage adapter. */
-export function makeAuthz(db: PGlite) {
+export function makeAuthz(
+  db: Connection,
+  onRead?: (rows: StoredTuple[]) => void,
+) {
   return new AuthSystem({
     schema: docSchema,
     storage: createPGliteAdapter<
       "user" | "team",
       "document" | "folder" | "team"
-    >(db),
+    >(db, onRead),
   });
 }
 
@@ -131,180 +138,171 @@ export const FIELD_CONTENT: Record<string, string> = {
   "doc-payroll#summary": DOCUMENTS[4]?.summary ?? "",
 };
 
-/**
- * Build the demo world. Domain rows go in with plain SQL; every *tuple* is
- * written through the polizy API directly, so each call shows the real shape of
- * the library. Each numbered block demonstrates one capability.
- */
-export async function seedWorld(db: PGlite, authz: Authz): Promise<void> {
-  for (const [id, name] of [
-    ["alice", "Alice"],
-    ["bob", "Bob"],
-    ["charlie", "Charlie"],
-    ["david", "David"],
-  ]) {
-    await db.query("INSERT INTO users (id, name) VALUES ($1, $2)", [id, name]);
-  }
-  for (const [id, name] of [
-    ["folder-engineering", "Engineering"],
-    ["folder-design", "Design"],
-  ]) {
-    await db.query("INSERT INTO folders (id, name) VALUES ($1, $2)", [
-      id,
-      name,
-    ]);
-  }
-  for (const [id, name] of [
-    ["team-eng", "Engineering Team"],
-    ["team-design", "Design Team"],
-  ]) {
-    await db.query("INSERT INTO teams (id, name) VALUES ($1, $2)", [id, name]);
-  }
-  for (const d of DOCUMENTS) {
-    await db.query(
-      "INSERT INTO documents (id, title, content) VALUES ($1, $2, $3)",
-      [d.id, d.title, d.content],
-    );
-  }
+/** Seed domain data and grants on the same transaction. */
+export async function seedWorld(db: Connection): Promise<void> {
+  await db.exec(`
+    INSERT INTO users (id, name) VALUES
+      ('alice', 'Alice'), ('bob', 'Bob'), ('charlie', 'Charlie'), ('david', 'David');
+    INSERT INTO folders (id, name) VALUES
+      ('folder-engineering', 'Engineering'), ('folder-design', 'Design');
+    INSERT INTO teams (id, name) VALUES
+      ('team-eng', 'Engineering Team'), ('team-design', 'Design Team');
+  `);
+  await db.query(
+    `INSERT INTO documents (id, title, content)
+     SELECT id, title, content FROM jsonb_to_recordset($1::jsonb)
+       AS input(id text, title text, content text)`,
+    [JSON.stringify(DOCUMENTS)],
+  );
 
-  // 1) DIRECT grants — the simplest tuple. `allow` writes (subject, relation, object).
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "folder", id: "folder-engineering" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-arch" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-api" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-payroll" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-nda" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "bob" },
-    toBe: "editor",
-    onWhat: { type: "document", id: "doc-arch" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "charlie" },
-    toBe: "owner",
-    onWhat: { type: "folder", id: "folder-design" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "charlie" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-brand" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "charlie" },
-    toBe: "owner",
-    onWhat: { type: "document", id: "doc-eu" },
-  });
-
-  // 2) HIERARCHY — `setParent` links a child object to a parent. Because
-  //    hierarchyPropagation sends `view`/`edit` downward, whoever can view the
-  //    folder can view the documents inside it.
-  await authz.setParent({
-    child: { type: "document", id: "doc-arch" },
-    parent: { type: "folder", id: "folder-engineering" },
-  });
-  await authz.setParent({
-    child: { type: "document", id: "doc-api" },
-    parent: { type: "folder", id: "folder-engineering" },
-  });
-  await authz.setParent({
-    child: { type: "document", id: "doc-brand" },
-    parent: { type: "folder", id: "folder-design" },
-  });
-
-  // 3) GROUPS — `addMember` makes a user a member of a team; a grant to the TEAM
-  //    is then inherited by every member. The Engineering team can view the
-  //    Engineering folder, so charlie & david (members) inherit view on the
-  //    folder AND, via the hierarchy above, on its documents.
-  await authz.addMember({
-    member: { type: "user", id: "charlie" },
-    group: { type: "team", id: "team-eng" },
-  });
-  await authz.addMember({
-    member: { type: "user", id: "david" },
-    group: { type: "team", id: "team-eng" },
-  });
-  await authz.addMember({
-    member: { type: "user", id: "bob" },
-    group: { type: "team", id: "team-design" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "alice" },
-    toBe: "owner",
-    onWhat: { type: "team", id: "team-eng" },
-  });
-  await authz.allow({
-    who: { type: "user", id: "charlie" },
-    toBe: "owner",
-    onWhat: { type: "team", id: "team-design" },
-  });
-  await authz.allow({
-    who: { type: "team", id: "team-eng" },
-    toBe: "viewer",
-    onWhat: { type: "folder", id: "folder-engineering" },
-  });
-
-  // 4) PUBLIC — `everyone("user")` is a wildcard subject; one tuple grants view
-  //    to every user, present or future.
-  await authz.allow({
-    who: everyone("user"),
-    toBe: "viewer",
-    onWhat: { type: "document", id: "doc-roadmap" },
-  });
-
-  // 5) TIME-LIMITED — a `when` validity window. Bob can view the NDA for 7 days;
-  //    Charlie's grant doesn't start until next week, so it denies right now.
-  await authz.allow({
-    who: { type: "user", id: "bob" },
-    toBe: "viewer",
-    onWhat: { type: "document", id: "doc-nda" },
-    when: { validUntil: new Date(Date.now() + 7 * 86_400_000) },
-  });
-  await authz.allow({
-    who: { type: "user", id: "charlie" },
-    toBe: "viewer",
-    onWhat: { type: "document", id: "doc-nda" },
-    when: { validSince: new Date(Date.now() + 7 * 86_400_000) },
-  });
-
-  // 6) ABAC — a `when.attributes` predicate, checked against the `context` you
-  //    pass to `check()` at request time. The Engineering team can view the EU
-  //    strategy only when region === "eu". Fail-closed: no context ⇒ denied.
-  await authz.allow({
-    who: { type: "team", id: "team-eng" },
-    toBe: "viewer",
-    onWhat: { type: "document", id: "doc-eu" },
-    when: {
-      attributes: [{ attribute: "region", operator: "eq", value: "eu" }],
+  const authz = makeAuthz(db);
+  // allowMany also accepts the edges that addMember and setParent create.
+  await authz.allowMany([
+    // 1) DIRECT grants — the simplest tuple. `allow` writes (subject, relation, object).
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "folder", id: "folder-engineering" },
     },
-  });
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-arch" },
+    },
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-api" },
+    },
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-payroll" },
+    },
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-nda" },
+    },
+    {
+      who: { type: "user", id: "bob" },
+      toBe: "editor",
+      onWhat: { type: "document", id: "doc-arch" },
+    },
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "owner",
+      onWhat: { type: "folder", id: "folder-design" },
+    },
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-brand" },
+    },
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "owner",
+      onWhat: { type: "document", id: "doc-eu" },
+    },
 
-  // 7) FIELD-LEVEL — `document` is a fieldLevelObject, so an id can carry a
-  //    `#field` suffix. Granting `doc-payroll#summary` exposes only that field:
-  //    Bob can read the payroll summary but NOT the confidential base document.
-  await authz.allow({
-    who: { type: "user", id: "bob" },
-    toBe: "viewer",
-    onWhat: { type: "document", id: "doc-payroll#summary" },
-  });
+    // 2) HIERARCHY — `setParent` links a child object to a parent. Because
+    //    hierarchyPropagation sends `view`/`edit` downward, whoever can view the
+    //    folder can view the documents inside it.
+    {
+      who: { type: "document", id: "doc-arch" },
+      toBe: "parent",
+      onWhat: { type: "folder", id: "folder-engineering" },
+    },
+    {
+      who: { type: "document", id: "doc-api" },
+      toBe: "parent",
+      onWhat: { type: "folder", id: "folder-engineering" },
+    },
+    {
+      who: { type: "document", id: "doc-brand" },
+      toBe: "parent",
+      onWhat: { type: "folder", id: "folder-design" },
+    },
+
+    // 3) GROUPS — `addMember` makes a user a member of a team; a grant to the TEAM
+    //    is then inherited by every member. The Engineering team can view the
+    //    Engineering folder, so charlie & david (members) inherit view on the
+    //    folder AND, via the hierarchy above, on its documents.
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "member",
+      onWhat: { type: "team", id: "team-eng" },
+    },
+    {
+      who: { type: "user", id: "david" },
+      toBe: "member",
+      onWhat: { type: "team", id: "team-eng" },
+    },
+    {
+      who: { type: "user", id: "bob" },
+      toBe: "member",
+      onWhat: { type: "team", id: "team-design" },
+    },
+    {
+      who: { type: "user", id: "alice" },
+      toBe: "owner",
+      onWhat: { type: "team", id: "team-eng" },
+    },
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "owner",
+      onWhat: { type: "team", id: "team-design" },
+    },
+    {
+      who: { type: "team", id: "team-eng" },
+      toBe: "viewer",
+      onWhat: { type: "folder", id: "folder-engineering" },
+    },
+
+    // 4) PUBLIC — `everyone("user")` is a wildcard subject; one tuple grants view
+    //    to every user, present or future.
+    {
+      who: everyone("user"),
+      toBe: "viewer",
+      onWhat: { type: "document", id: "doc-roadmap" },
+    },
+
+    // 5) TIME-LIMITED — a `when` validity window. Bob can view the NDA for 7 days;
+    //    Charlie's grant doesn't start until next week, so it denies right now.
+    {
+      who: { type: "user", id: "bob" },
+      toBe: "viewer",
+      onWhat: { type: "document", id: "doc-nda" },
+      when: { validUntil: new Date(Date.now() + 7 * 86_400_000) },
+    },
+    {
+      who: { type: "user", id: "charlie" },
+      toBe: "viewer",
+      onWhat: { type: "document", id: "doc-nda" },
+      when: { validSince: new Date(Date.now() + 7 * 86_400_000) },
+    },
+
+    // 6) ABAC — a `when.attributes` predicate, checked against the `context` you
+    //    pass to `check()` at request time. The Engineering team can view the EU
+    //    strategy only when region === "eu". Fail-closed: no context ⇒ denied.
+    {
+      who: { type: "team", id: "team-eng" },
+      toBe: "viewer",
+      onWhat: { type: "document", id: "doc-eu" },
+      when: {
+        attributes: [{ attribute: "region", operator: "eq", value: "eu" }],
+      },
+    },
+
+    // 7) FIELD-LEVEL — `document` is a fieldLevelObject, so an id can carry a
+    //    `#field` suffix. Granting `doc-payroll#summary` exposes only that field:
+    //    Bob can read the payroll summary but NOT the confidential base document.
+    {
+      who: { type: "user", id: "bob" },
+      toBe: "viewer",
+      onWhat: { type: "document", id: "doc-payroll#summary" },
+    },
+  ]);
 }
 
 // --- per-visitor instance (browser only) -----------------------------------
@@ -322,18 +320,19 @@ async function boot() {
   const db = new PGlite("idb://polizy-demo");
   await db.waitReady;
   await migrate(db);
-  const authz = makeAuthz(db);
-  const { rows } = await db.query<{ n: number }>(
-    "SELECT COUNT(*)::int AS n FROM polizy_tuple",
-  );
-  if (!rows[0] || rows[0].n === 0) await seedWorld(db, authz);
-  return { db, authz };
+  // Grant revocations can leave the tuple table empty. Users are seeded
+  // once and cannot be removed in the demo.
+  const { rows } = await db.query("SELECT 1 FROM users LIMIT 1");
+  if (!rows.length) await db.transaction(seedWorld);
+  return { db, authz: makeAuthz(db) };
 }
 
 export async function resetWorld(): Promise<void> {
-  const { db, authz } = await getDb();
-  await db.exec("TRUNCATE polizy_tuple, documents, folders, teams, users");
-  await seedWorld(db, authz);
+  const { db } = await getDb();
+  await db.transaction(async (tx) => {
+    await tx.exec("TRUNCATE polizy_tuple, documents, folders, teams, users");
+    await seedWorld(tx);
+  });
 }
 
 export { everyone };

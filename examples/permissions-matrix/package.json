@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.4.6",
+    "example-pglite-storage": "workspace:*",
     "polizy": "workspace:*",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

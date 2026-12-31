@@ -1,15 +1,8 @@
 # Framework Integrations
 
-All examples build one shared `authz` instance per process and import it where
-needed. They use the Prisma adapter via `PrismaStorageAdapter` (a factory — call
-it, no `new`) from the `polizy/prisma-storage` subpath; see
-[PRISMA-SETUP.md](PRISMA-SETUP.md) for the required `PolizyTuple` model and
-migration. Swap in `new InMemoryStorageAdapter()` from `"polizy"` for tests.
+Reuse one root `authz` and database pool per process. For uncommitted data or transaction-local tenant isolation, build an `authz` with `PrismaStorageAdapter(tx)` inside the transaction callback. Keep that instance inside the callback. Use `new InMemoryStorageAdapter()` from `polizy` for tests.
 
-> **Typing actions:** `check`'s `canThey` is typed to your schema's actions
-> (`TypedAction`). The middleware/helpers below take `action: string` for
-> brevity; for full type-safety, type the parameter as `TypedAction<typeof schema>`
-> (or a string-literal union of your actions) so typos are caught at compile time.
+The client initialization below uses Prisma 6. See [Prisma setup](PRISMA-SETUP.md) for the required `PolizyTuple` model and client configuration for Prisma 6, 7 or 8. Keep middleware actions typed as `TypedAction<typeof schema>` or a literal union.
 
 ## Express.js
 
@@ -48,7 +41,7 @@ export const authz = new AuthSystem({
 import { Request, Response, NextFunction } from "express";
 import { authz } from "../auth";
 
-export function authorize(action: string, getObject: (req: Request) => { type: string; id: string }) {
+export function authorize(action: "view" | "edit" | "delete", getObject: (req: Request) => { type: string; id: string }) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const userId = req.user?.id;
     if (!userId) {
@@ -147,6 +140,7 @@ export const authz = new AuthSystem({
 "use server";
 
 import { authz } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/session";
 
 export async function updateDocument(docId: string, content: string) {
@@ -200,39 +194,27 @@ export async function GET(
 }
 ```
 
-### React Component with Permission Check
+### Batch the permissions in the server loader
+
+Keep the database client server-side. Avoid an effect per row and an HTTP call per button. Fetch a bounded, tenant-scoped page, check it once, and pass only visible fields and flags to the component.
 
 ```typescript
-// components/DocumentActions.tsx
-"use client";
+const actions = ["view", "edit", "delete"] as const;
+const flags = await authz.checkMany(
+  rows.flatMap(({ id }) => actions.map(canThey => ({
+    who, canThey, onWhat: { type: "document" as const, id }, context,
+  }))),
+);
 
-import { useEffect, useState } from "react";
-import { checkPermission } from "@/app/documents/actions";
-
-export function DocumentActions({ docId }: { docId: string }) {
-  const [canEdit, setCanEdit] = useState(false);
-  const [canDelete, setCanDelete] = useState(false);
-
-  useEffect(() => {
-    async function loadPermissions() {
-      const [edit, del] = await Promise.all([
-        checkPermission(docId, "edit"),
-        checkPermission(docId, "delete"),
-      ]);
-      setCanEdit(edit);
-      setCanDelete(del);
-    }
-    loadPermissions();
-  }, [docId]);
-
-  return (
-    <div>
-      {canEdit && <button>Edit</button>}
-      {canDelete && <button>Delete</button>}
-    </div>
-  );
-}
+const visible = rows.flatMap(({ id, title }, i) => {
+  const offset = i * actions.length;
+  return flags[offset]
+    ? [{ id, title, canEdit: flags[offset + 1], canDelete: flags[offset + 2] }]
+    : [];
+});
 ```
+
+Recheck the action in the mutation handler. Keep `withReadScope` local to a request when mixing operations and reopen it after writes. For pagination, advance the cursor past the last candidate examined, including denied rows. See [the performance playbook](../../polizy-storage/references/PERFORMANCE.md).
 
 ---
 
@@ -304,7 +286,7 @@ import { authz } from "./auth";
 const fastify = Fastify();
 
 // Decorator for authorization
-fastify.decorateRequest("authorize", async function (action: string, object: { type: string; id: string }) {
+fastify.decorateRequest("authorize", async function (action: "view" | "edit" | "delete", object: { type: string; id: string }) {
   const userId = this.user?.id;
   if (!userId) return false;
 
@@ -379,9 +361,7 @@ export const documentRouter = t.router({
 - **Batch with `checkMany`** when a handler renders a list (e.g. which rows the
   user may edit): `const flags = await authz.checkMany(rows.map(r => ({ who, canThey: "edit", onWhat: { type: "document", id: r.id } })))` avoids an N+1
   loop of checks.
-- **Depth errors are real now.** Past `defaultCheckDepth` (20), `check` throws
-  `MaxDepthExceededError` rather than returning `false`. Either let your error
-  handler surface it, or construct `AuthSystem` with `maxDepthBehavior: "deny"`.
+- **Handle traversal limits.** By default `check` throws `MaxDepthExceededError` when traversal exceeds `defaultCheckDepth` (20). Log the error without exposing private tuple data. Only configure `maxDepthBehavior: "deny"` if the application can treat an over-depth path as denied.
 
 For richer authorization scenarios (teams, folder inheritance, temporary access,
 field-level permissions), see **[polizy-patterns](../../polizy-patterns/SKILL.md)**.

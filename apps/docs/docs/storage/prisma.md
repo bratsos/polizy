@@ -20,8 +20,8 @@ The core `polizy` package does not depend on `@prisma/client`. `@prisma/client` 
   <TabItem value="prisma6" label="Prisma 6" default>
 
 ```bash
-npm install @prisma/client
-npm install --save-dev prisma
+npm install @prisma/client@6
+npm install --save-dev prisma@6
 ```
 
   </TabItem>
@@ -30,18 +30,18 @@ npm install --save-dev prisma
 Prisma 7 requires Node.js `22.12+` or `24+` and a driver adapter such as `@prisma/adapter-pg`:
 
 ```bash
-npm install @prisma/client @prisma/adapter-pg pg
-npm install --save-dev prisma @types/pg
+npm install @prisma/client@7 @prisma/adapter-pg@7 pg
+npm install --save-dev prisma@7 @types/pg
 ```
 
   </TabItem>
   <TabItem value="prisma8" label="Prisma 8">
 
-Prisma 8 (`@prisma/orm-postgres`) requires TypeScript `>= 5.9`:
+Use TypeScript `>= 5.9` with this tested combination of Prisma 8 packages.
 
 ```bash
-npm install @prisma/orm-postgres pg temporal-polyfill
-npm install --save-dev prisma @types/pg
+npm install @prisma/orm-postgres@8.0.0-rc.25 pg temporal-polyfill
+npm install --save-dev prisma@8.0.0-rc.35 @prisma/cli-engine@0.10.4 @types/pg
 ```
 
   </TabItem>
@@ -58,7 +58,7 @@ Add `PolizyTuple` to `schema.prisma`. Add `PolizyRole` as well if you use `Prism
 
 :::warning
 
-Keep this model structure unchanged. The compound `@@unique` constraint makes grants idempotent (re-writing an existing tuple updates its condition rather than creating a duplicate). The `@@index` definitions are required for query performance.
+Use the exact field names and compound `@@unique` constraint. Rewriting a grant updates its condition only when one is supplied.
 
 :::
 
@@ -73,8 +73,8 @@ model PolizyTuple {
   condition   Json?
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 
 // Only needed for PrismaRoleCatalog
@@ -86,7 +86,6 @@ model PolizyRole {
   actions Json
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 
@@ -95,7 +94,7 @@ model PolizyRole {
 
 Create `contract.prisma`. The `// use prisma-8` header is required. Both models must live in the default `public` namespace with these exact model and field names (the adapter reads `db.orm.public.PolizyTuple` and `db.orm.public.PolizyRole`).
 
-Use `Jsonb` (not plain `Json`, which lacks equality filtering, and not `Json(storage: jsonb)`, which fails on `@prisma/orm-postgres` `8.0.0-rc.21`). The table is `"PolizyTuple"` with camelCase columns matching the Prisma 6 and 7 layout, so an existing Prisma 6 or 7 table can be reused.
+Use `Jsonb` for `condition` and `actions` to support JSON equality filters.
 
 ```prisma
 // use prisma-8
@@ -110,8 +109,8 @@ model PolizyTuple {
   condition   Jsonb?
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 
 // Only for PrismaRoleCatalog
@@ -123,7 +122,6 @@ model PolizyRole {
   actions Jsonb
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 
@@ -132,33 +130,27 @@ model PolizyRole {
 
 ---
 
-## 3. Run migrations and code generation
+### Index design
+
+The tuple's compound unique key enforces one grant per subject, relation and object. Its leading columns serve subject and membership lookups. The role catalog's unique key also serves tenant lookups.
+
+Use `(objectType, objectId, relation)` for direct grants and reverse traversal, and `(relation, id)` for relation-wide traversal and ordered raw pages. Verify query plans and write costs on representative data. See [index design](./adapter-reference.md#key-specifications).
+
+## 3. Generate the client or contract
+
+The database must contain the tables, fields and constraints defined above. Client or contract generation only prepares the application code.
 
 <Tabs>
-  <TabItem value="prisma6" label="Prisma 6" default>
+  <TabItem value="prisma6-7" label="Prisma 6 & 7" default>
+
+For Prisma 7, put the datasource URL in `prisma.config.ts`. Both the `prisma-client` and `prisma-client-js` generators work.
 
 ```bash
-# Create and apply a migration
-npx prisma migrate dev --name add_polizy_tuples
-
-# Or push schema changes directly
-npx prisma db push
-
-# Generate client types
 npx prisma generate
 ```
 
   </TabItem>
-  <TabItem value="prisma7" label="Prisma 7">
 
-In Prisma 7, the datasource URL lives in `prisma.config.ts`. Both the `prisma-client` and `prisma-client-js` generators work.
-
-```bash
-npx prisma migrate dev --name add_polizy_tuples
-npx prisma generate
-```
-
-  </TabItem>
   <TabItem value="prisma8" label="Prisma 8">
 
 Configure `prisma.config.ts`:
@@ -175,14 +167,11 @@ export default definePrismaConfig({
 });
 ```
 
-Emit `contract.json` and `contract.d.ts` next to the contract, then update the database:
+Emit `contract.json` and `contract.d.ts` next to the contract.
 
 ```bash
 npx prisma contract emit
-npx prisma db update
 ```
-
-`prisma db update` also creates the tables in an empty database.
 
   </TabItem>
 </Tabs>
@@ -193,7 +182,7 @@ npx prisma db update
 
 :::important
 
-`PrismaAdapter` (and its alias `PrismaStorageAdapter`) is a **factory function**, not a class. Call it directly; do not use `new`.
+Call the factory as `PrismaAdapter(prisma)` or `PrismaStorageAdapter(prisma)` without `new`.
 
 :::
 
@@ -266,9 +255,9 @@ const authz = new AuthSystem({
 
 ## 5. Enable Strong Consistency (PostgreSQL)
 
-By default, queries in polizy run as live reads. When you pass `consistency: "strong"`, a root-client adapter runs the operation inside `withSnapshot`, opening an interactive transaction so all reads see one point-in-time snapshot.
+By default, queries in polizy run as live reads. When you pass `consistency: "strong"`, a root-client adapter runs the operation inside `withSnapshot`, opening an interactive transaction using the configured isolation level. PostgreSQL needs repeatable reads or stronger isolation for a single snapshot across statements.
 
-On PostgreSQL, configure `snapshotIsolationLevel: "RepeatableRead"` so snapshot reads do not block concurrent writes:
+On PostgreSQL, configure `snapshotIsolationLevel: "RepeatableRead"` to keep a consistent view throughout the operation.
 
 ```ts
 const storage = PrismaAdapter(prisma, {
@@ -276,20 +265,20 @@ const storage = PrismaAdapter(prisma, {
 });
 ```
 
-On Prisma 8, `snapshotIsolationLevel` is honored starting in `@prisma/orm-postgres` `8.0.0-rc.25`. Earlier release candidates (such as `rc.21`) ignore the isolation level, so `withSnapshot` runs at `READ COMMITTED`.
+On Prisma 8, `snapshotIsolationLevel` requires `@prisma/orm-postgres` `8.0.0-rc.25` or later.
 
 For SQLite, leave `snapshotIsolationLevel` unset because SQLite read transactions are already snapshots.
 
 ### Customizing Transaction Timeouts
 
-Use `transactionOptions` to configure the interactive transaction used by `withSnapshot`:
+On a root client, use `transactionOptions` to configure interactive transactions for `withSnapshot` and bulk writes.
 
 ```ts
 const storage = PrismaAdapter(prisma, {
   snapshotIsolationLevel: "RepeatableRead",
   transactionOptions: {
     maxWait: 5000, // Prisma 6/7 only: time (in ms) to wait for a connection (default: 2000)
-    timeout: 10000, // Timeout (in ms) for the snapshot transaction (default: 5000 in Prisma 6/7)
+    timeout: 10000, // Transaction timeout (in ms) (default: 5000 in Prisma 6/7)
   },
 });
 ```
@@ -312,7 +301,7 @@ When given a transaction client:
 
 1. Every read and write runs on that transaction, using its isolation level, its RLS / `set_config` settings, and its uncommitted writes.
 2. The adapter does **not** expose `withSnapshot`, so `consistency: "strong"` reads also run on the caller's transaction instead of opening a separate connection.
-3. `write()` executes its upserts in sequence on the caller's transaction, so tuple writes are atomic with the transaction and roll back if it rolls back.
+3. All writes, including `allowMany` batches, commit or roll back with the caller’s transaction. Bind the role catalog to that same transaction when updating role metadata and capability tuples together.
 
 Prisma marks its own transaction clients (Prisma 6/7: an internal transaction symbol; Prisma 8: the `invalidated` flag on `tx`), and polizy treats a client with that mark as a transaction client. Any other client (a root client, an `$extends` client, or your own wrapper) is a root client: writes run in one transaction through its `$transaction` / `transaction()`, and it gets `withSnapshot`. Pass Prisma's `tx` itself, not a wrapper around it. An object that is neither (no transaction mark and no `$transaction` / `transaction()` method) is rejected when the adapter is created, because its writes could not be atomic.
 
@@ -350,16 +339,23 @@ await db.transaction(
 
 ---
 
+### Keeping transactions short
+
+Reuse the root client or pool for the lifetime of the process. Create transaction-bound adapters inside their callbacks only. Avoid per-row transactions and unrelated network calls while holding a connection.
+
+Use `allowMany` for a bounded batch. Generated Prisma 6/7 clients with supported PostgreSQL or SQLite bulk operations and the Prisma 8 PostgreSQL adapter can insert new tuples in chunks of up to 128. Conflicts, repeated keys and other clients can require individual upserts. Results follow input order. A single call remains atomic across chunks. Measure initial imports, re-grants with no condition and explicit condition replacements separately. Repeating a grant with an explicit condition can issue a per-key upsert even if the values match. Verify client extensions cover bulk operations as well as individual upserts. For transaction-bound adapters, the caller controls transaction timeouts.
+
 ## 7. Role Catalog (`PrismaRoleCatalog`)
 
 If you use `RoleRegistry` with a persistent catalog, `PrismaRoleCatalog` accepts the same Prisma 6, 7, and 8 root and transaction clients as `PrismaAdapter` and reads/writes the `PolizyRole` table:
 
 ```ts
-import { RoleRegistry } from "polizy";
+import { AuthSystem, RoleRegistry } from "polizy";
 import { PrismaAdapter, PrismaRoleCatalog } from "polizy/prisma-storage";
 
 const storage = PrismaAdapter(client);
 const catalog = PrismaRoleCatalog(client);
+const authz = new AuthSystem({ storage, schema });
 
 const roles = new RoleRegistry(authz, schema, { catalog });
 ```

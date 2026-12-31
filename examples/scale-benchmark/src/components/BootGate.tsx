@@ -20,10 +20,7 @@ export function BootGate() {
 
   useEffect(() => {
     let active = true;
-    // In-memory (not idb://): this is a performance benchmark, and an
-    // IndexedDB-backed VFS pays async page-I/O on every query — that swamps the
-    // engine's cost by ~100× and would measure the browser's disk, not polizy.
-    // The dataset is regenerated each session anyway, so persistence adds nothing.
+    // A fresh in-memory database keeps IndexedDB I/O out of the timings.
     bootDb().then((d) => {
       if (active) setDb(d);
     });

@@ -111,8 +111,7 @@ const schema = defineSchema({
     editor: { type: "direct" },
     viewer: { type: "direct" },
 
-    // Structure — two membership axes and two containment axes (0.3.0
-    // supports multiple group/hierarchy relations; check() traverses all).
+    // check() traverses both membership and both hierarchy relations.
     member: { type: "group" },         // user → team
     orgMember: { type: "group" },      // user → organization
     folderParent: { type: "hierarchy" }, // resource → folder
@@ -143,7 +142,7 @@ const schema = defineSchema({
 // - org_member can view all resources in their org (via orgParent + hierarchyPropagation)
 // - org_admin can manage all resources
 // - Individual resource permissions for external sharing
-// Note: `as` is REQUIRED here because the schema has >1 group and >1 hierarchy relation.
+// Pass `as` when several relations are eligible and no default is configured.
 ```
 
 ---

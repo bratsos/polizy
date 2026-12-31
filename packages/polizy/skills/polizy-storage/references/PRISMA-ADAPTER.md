@@ -1,22 +1,12 @@
 # Prisma Adapter Setup
 
-Complete guide for setting up the Prisma storage adapter (`polizy 0.8.x`, supporting Prisma 6, 7, and 8).
-
-The adapter is exported from the **`polizy/prisma-storage`** subpath (so the core
-entry never pulls in `@prisma/client`) and is a **factory function**, not a
-class. `PrismaStorageAdapter` and `PrismaAdapter` are the same function under two
-names. One factory handles Prisma 6, Prisma 7, and Prisma 8 — the client's shape
-selects the backend automatically (a Prisma 8 client has `.orm`). Both root
-clients and interactive transaction clients (`tx`) are accepted.
+Import `PrismaAdapter` or its alias `PrismaStorageAdapter` from `polizy/prisma-storage`. Call the factory with a shared root client or a transaction client. It selects the Prisma 6, 7 or 8 backend from the client.
 
 ```ts
-// ✅ 0.3.0
-import { PrismaStorageAdapter } from "polizy/prisma-storage"; // alias of PrismaAdapter
-const storage = PrismaStorageAdapter(new PrismaClient());     // call it — no `new`
+import { PrismaAdapter } from "polizy/prisma-storage";
+import { prisma } from "./prisma";
 
-// ❌ never existed — do not do this
-import { PrismaStorageAdapter } from "polizy";
-const storage = new PrismaStorageAdapter(prisma);
+const storage = PrismaAdapter(prisma);
 ```
 
 ## Prerequisites
@@ -24,8 +14,12 @@ const storage = new PrismaStorageAdapter(prisma);
 **Prisma 6 or 7** (`@prisma/client` `^6.0.0 || ^7.0.0`, optional peer dependency):
 
 ```bash
-npm install @prisma/client
-npm install -D prisma
+# Prisma 6
+npm install @prisma/client@6
+npm install -D prisma@6
+# Or Prisma 7 with PostgreSQL
+npm install @prisma/client@7 @prisma/adapter-pg@7 pg
+npm install -D prisma@7 @types/pg
 
 # Initialize Prisma if not already
 npx prisma init
@@ -33,18 +27,18 @@ npx prisma init
 
 Prisma 7 requires Node 22.12+ or 24+, places the datasource URL in `prisma.config.ts`, and passes a driver adapter (such as `@prisma/adapter-pg`) to `new PrismaClient({ adapter })`. Both `prisma-client` and `prisma-client-js` generators work.
 
-**Prisma 8** (`@prisma/orm-postgres`, no polizy peer dependency required):
+**Prisma 8** (release candidates tested in this repository, no polizy peer dependency required)
 
 ```bash
-npm install @prisma/orm-postgres pg temporal-polyfill
-npm install -D prisma @types/pg
+npm install @prisma/orm-postgres@8.0.0-rc.25 pg temporal-polyfill
+npm install -D prisma@8.0.0-rc.35 @prisma/cli-engine@0.10.4 @types/pg
 ```
 
 Requires TypeScript >= 5.9. For Prisma 8's `contract.prisma` and client setup, see [Prisma 8 Setup](#prisma-8-setup) below.
 
-## Step 1: Add Prisma Model
+## Prisma model for Prisma 6 and 7
 
-Add to your `prisma/schema.prisma`:
+Define the tuple model in `prisma/schema.prisma`. For a persistent role catalog include the [optional role model](#optional-role-catalog) too.
 
 ```prisma
 model PolizyTuple {
@@ -64,39 +58,24 @@ model PolizyTuple {
   // Optional conditions: { validSince?, validUntil?, attributes? }
   condition Json?
 
-  // REQUIRED in 0.3.0 — the adapter upserts on this key for idempotent writes.
+  // This key is required for idempotent writes.
   @@unique([subjectType, subjectId, relation, objectType, objectId])
 
-  // Hot-path indexes: "what does this subject have?" / "who has this object?"
-  @@index([subjectType, subjectId, relation])
+  // The unique key covers subject lookups. Index the other directions.
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 ```
 
-> The `@@unique([subjectType, subjectId, relation, objectType, objectId])`
-> constraint is **required** in 0.3.0. Writes are implemented as an
-> upsert-in-transaction keyed on it; without the constraint the upsert has no
-> target and idempotent grants cannot work. If you are upgrading from 0.2.x and earlier and
-> have duplicate rows, dedupe before migrating or the constraint will fail to
-> apply (see the migration guide).
-
-## Step 2: Run Migration
+The five-column unique constraint identifies one grant. Verify that the live database matches the model and generate the Prisma client.
 
 ```bash
-# Development
-npx prisma migrate dev --name add_polizy_tuples
-
-# Generate client
 npx prisma generate
 ```
 
-For production:
+## Configure the adapter
 
-```bash
-npx prisma migrate deploy
-```
-
-## Step 3: Use the Adapter
+This example uses Prisma 6 with PostgreSQL. Use `RepeatableRead` to hold a consistent snapshot across statements on PostgreSQL. Leave `snapshotIsolationLevel` unset on SQLite.
 
 ```typescript
 import { AuthSystem } from "polizy";
@@ -110,7 +89,7 @@ const storage = PrismaAdapter(prisma, {
   transactionOptions: {
     maxWait: 5000,    // maximum wait time (Prisma 6/7 default 2000ms; ignored on Prisma 8)
     timeout: 10000,   // timeout for the transaction (Prisma 6/7 default 5000ms)
-  }, // raise these for strong-consistency list operations over large stores
+  }, // measure query and pool wait time before adjusting
 });
 
 const authz = new AuthSystem({
@@ -147,7 +126,7 @@ Both `prisma-client` and `prisma-client-js` generators work, and `PrismaAdapter(
 
 ## Prisma 8 Setup
 
-Prisma 8 (`prisma` + `@prisma/orm-postgres`) uses a `contract.prisma` file instead of `schema.prisma`. The `// use prisma-8` first line is required, and `Jsonb` is required for `condition` and `actions` (plain `Json` maps to `json`, which has no equality filter; `Jsonb` works on rc.21+, whereas `Json(storage: jsonb)` fails on rc.21):
+Start `contract.prisma` with `// use prisma-8`. Keep both models in the `public` namespace and use `Jsonb` for `condition` and `actions` to support equality filtering.
 
 ```prisma
 // use prisma-8
@@ -162,8 +141,8 @@ model PolizyTuple {
   condition   Jsonb?
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 
 // Only for PrismaRoleCatalog
@@ -175,13 +154,10 @@ model PolizyRole {
   actions Jsonb
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 
-The generated table is `"PolizyTuple"` with camelCase columns — the same layout as Prisma 6/7, so an existing Prisma 6/7 table can be reused.
-
-Configure `prisma.config.ts`:
+Configure the contract path and PostgreSQL connection in `prisma.config.ts`.
 
 ```ts
 import { definePrismaConfig } from "@prisma/cli-engine";
@@ -195,14 +171,13 @@ export default definePrismaConfig({
 });
 ```
 
-Emit the contract types/JSON and update the database:
+Generate the contract types and JSON.
 
 ```bash
 npx prisma contract emit
-npx prisma db update   # also creates the tables in an empty database
 ```
 
-Instantiate the client and adapter:
+Instantiate the client and adapter. Create the catalog only if you include `PolizyRole`.
 
 ```ts
 import postgres from "@prisma/orm-postgres/runtime";
@@ -219,22 +194,11 @@ const storage = PrismaAdapter(db, { snapshotIsolationLevel: "RepeatableRead" });
 const catalog = PrismaRoleCatalog(db);
 ```
 
-- `transactionOptions.timeout` is passed through; Prisma 8 has no `maxWait` (ignored).
-- `snapshotIsolationLevel` is honored from `@prisma/orm-postgres` `8.0.0-rc.25`. Earlier RCs (such as `rc.21`) silently ignore it, so `withSnapshot` runs at `READ COMMITTED` there.
+Prisma 8 accepts `transactionOptions.timeout` and ignores `maxWait`. Use `@prisma/orm-postgres` `8.0.0-rc.25` for the snapshot isolation option shown here.
 
-## Optional: Role Catalog Table (0.5.0)
+## Optional role catalog
 
-This table is **only** needed if you use `RoleRegistry` with a **persistent**
-catalog. Skip it entirely otherwise — runtime roles are pure tuples and live in
-`PolizyTuple` like everything else.
-
-A role's capabilities (`cap_<action>`) and assignments (the `assignee` group
-relation) are ordinary relationship tuples in `PolizyTuple`. The catalog stores
-only **metadata**: a role's existence and its label, so a permission-less role
-stays listable. **The engine never reads the catalog** — `check()`, `explain()`,
-and the rest resolve roles purely from the tuples in your `StorageAdapter`.
-
-Add the model to your `prisma/schema.prisma`:
+Use `PrismaRoleCatalog` to persist role metadata so `listRoles` and `permissionMatrix` can include roles with no capabilities. The engine checks capabilities (`cap_<action>`) and assignments (`assignee`) using the `PolizyTuple` table. For Prisma 8, the contract above includes the optional model. For Prisma 6 and 7 use this model in `prisma/schema.prisma`.
 
 ```prisma
 model PolizyRole {
@@ -245,25 +209,15 @@ model PolizyRole {
   actions Json
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 
-Migrate as usual:
-
-```bash
-npx prisma migrate dev --name add_polizy_roles
-npx prisma generate
-```
-
-Then wire `PrismaRoleCatalog(prisma)` into the `RoleRegistry`:
+Pass the same client to both factories. Use the schema returned by `withRoleScaffold`.
 
 ```typescript
 import { AuthSystem, RoleRegistry } from "polizy";
 import { PrismaAdapter, PrismaRoleCatalog } from "polizy/prisma-storage";
-import { PrismaClient } from "@prisma/client";
-
-const prisma = new PrismaClient();
+import { prisma } from "./prisma";
 
 const authz = new AuthSystem({
   storage: PrismaAdapter(prisma),
@@ -275,61 +229,23 @@ const roles = new RoleRegistry(authz, schema, {
 });
 ```
 
-Like the tuple adapter, `PrismaRoleCatalog` is a **factory function** exported
-from `polizy/prisma-storage` — call it, no `new`. Omit `catalog` to use the
-in-memory `InMemoryRoleCatalog` (or no catalog at all), in which case roles are
-discoverable only through their tuples.
+For tests, use `new InMemoryRoleCatalog()`. Omitting the catalog leaves roles discoverable only through their tuples.
 
-## Adapter Behavior (0.3.0)
+## Adapter behavior
 
-The Prisma adapter is held to the same shared contract as the in-memory adapter:
+Use `allowMany` for a bounded batch. Generated Prisma 6/7 clients with supported PostgreSQL or SQLite bulk operations and the Prisma 8 PostgreSQL adapter can insert new tuples in chunks of up to 128. Conflicts, repeated keys and other clients can require individual upserts. Results follow input order. A single call remains atomic across chunks. Measure initial imports, re-grants with no condition and explicit condition replacements separately. Replaying an explicit condition on an existing key can still issue a per-key upsert even if the values match. Verify client extensions cover bulk operations as well as individual upserts. Root-client `transactionOptions` apply to interactive bulk writes as well as snapshot reads. The caller controls timeouts on an existing transaction.
 
-- **Idempotent writes.** `write()` upserts each tuple on the
-  `(subject, relation, object)` unique key inside a single `$transaction`, so
-  re-granting the same triple updates its condition instead of inserting a
-  duplicate. Stored tuples are returned in input order. A condition is only
-  written when provided — re-granting without `when` leaves any existing
-  condition untouched; revoke to clear it.
-- **Conditions survive the round trip.** `condition` is a JSON column, and JSON
-  has no `Date`. On read, the adapter revives `validSince`/`validUntil` from ISO
-  strings back to `Date` so the engine's condition logic gets the type it
-  expects. (In 0.2.x and earlier these stayed strings and `check()` threw on time-based
-  grants — that is fixed.)
-- **`delete()` does not over-delete.** The filter means
-  `(who? subject==who) AND (was? relation==was) AND (onWhat? object==onWhat OR (!who AND subject==onWhat))`.
-  An explicit `who` is AND-ed and never dropped, so single-tuple revocations
-  (`removeParent`, `removeMember`) no longer remove unrelated rows the way the
-  0.2.x and earlier adapter's `who`-dropping `OR` did.
-- **Pagination.** `findTuples(filter, { limit, offset })` maps to Prisma
-  `take`/`skip` with a stable `orderBy: { id: "asc" }`, so paging `listTuples`
-  is deterministic.
-- **Condition filter behavior (0.6.0).** Passing `findTuples({ condition: undefined })` with the key present imposes no condition constraint on the query (previously PrismaAdapter filtered by `IS NULL`, which was unreachable through the engine). It now aligns with the in-memory adapter.
+- **Idempotent writes.** The full tuple key identifies a grant. Re-granting without `when` preserves any existing condition. A supplied condition replaces the entire stored condition.
+- **Condition values.** The adapter restores `validSince` and `validUntil` as `Date` values from JSON and preserves attribute predicates. Malformed restrictions must deny access.
+- **Revocation.** Combine every supplied filter. With `who` present, `onWhat` must match the object. Without `who`, `onWhat` can match either endpoint. Use `who`, `was` and `onWhat` together to remove one grant.
+- **Pagination.** `listTuples(filter, { limit, offset })` delegates raw pagination to storage, ordered by ID, except that filters with multiple distinct relations paginate in memory. Writes between pages can shift offsets.
+- **Condition filtering.** `findTuples({ condition: undefined })` leaves the condition unrestricted.
 
 ## Index Recommendations
 
-### Basic Indexes (Required)
+The compound unique key covers subject and membership reads through its leading columns. Keep the reverse `(objectType, objectId, relation)` index for grants and hierarchy links. The `(relation, id)` index helps selective relation-only reads and stable pages. The optional role catalog's unique `(tenant, key)` already supports tenant lists.
 
-```prisma
-@@unique([subjectType, subjectId, relation, objectType, objectId])
-@@index([subjectType, subjectId, relation])
-@@index([objectType, objectId, relation])
-```
-
-### Additional Indexes (High Volume)
-
-```prisma
-// For listAccessibleObjects queries
-@@index([objectType, relation])
-
-// For finding all tuples by object
-@@index([objectType, objectId])
-
-// For finding all tuples by subject
-@@index([subjectType, subjectId])
-
-// For group membership lookups
-@@index([relation, objectType, objectId])
-```
+Check representative read plans and measure write cost before adding shorter prefix indexes. See [query plans and batch measurements](PERFORMANCE.md).
 
 ## Schema Variations
 
@@ -349,31 +265,14 @@ model PolizyTuple {
   createdAt DateTime @default(now()) @db.Timestamptz
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 ```
 
-### MySQL
+### Other providers
 
-```prisma
-model PolizyTuple {
-  id String @id @default(uuid())
-
-  subjectType String @db.VarChar(255)
-  subjectId   String @db.VarChar(255)
-  relation    String @db.VarChar(255)
-  objectType  String @db.VarChar(255)
-  objectId    String @db.VarChar(512)
-  condition   Json?
-
-  createdAt DateTime @default(now())
-
-  @@unique([subjectType, subjectId, relation, objectType, objectId], map: "polizy_tuple_unique")
-  @@index([subjectType, subjectId, relation], map: "polizy_tuple_subject_idx")
-  @@index([objectType, objectId, relation], map: "polizy_tuple_object_idx")
-}
-```
+Use the full unique key. Check the provider's combined index width and collation against real identifiers. Distinct types, IDs and relation names must remain distinct in storage. Test condition round trips, conflict handling and batch limits on the target provider.
 
 ### SQLite (Development)
 
@@ -389,93 +288,22 @@ model PolizyTuple {
   condition   Json?  // Prisma maps Json to TEXT on SQLite
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 ```
 
-Keep the column as `Json?` (this is what the library's own schema uses with the
-SQLite provider). A missing condition column value means an unconditional grant. Malformed stored restrictions, including a null date inside a condition, deny access in 0.8. The adapter serializes/parses the JSON for you and revives
-`validSince`/`validUntil` to `Date` on read on every provider — do not store
-`condition` as a hand-rolled `String`.
+Use `Json?` for `condition`. A missing condition means an unconditional grant. A malformed restriction, such as a null date inside a condition, denies access.
 
 ## Connection Management
 
-### Single Connection
+Reuse a root client or pool per process. Keep a transaction client within its callback. Track active and waiting connections across all workers. Keep unrelated HTTP calls and retry backoff outside transactions.
 
-```typescript
-// Singleton pattern
-let prisma: PrismaClient;
-
-export function getPrisma() {
-  if (!prisma) {
-    prisma = new PrismaClient();
-  }
-  return prisma;
-}
-
-export const authz = new AuthSystem({
-  storage: PrismaAdapter(getPrisma()),
-  schema,
-});
-```
-
-### Connection Pooling
-
-```typescript
-const prisma = new PrismaClient({
-  datasources: {
-    db: {
-      url: process.env.DATABASE_URL,
-    },
-  },
-  // Connection pool settings via DATABASE_URL
-  // e.g., ?connection_limit=5&pool_timeout=10
-});
-```
-
-### Graceful Shutdown
-
-```typescript
-async function shutdown() {
-  await prisma.$disconnect();
-  process.exit(0);
-}
-
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-```
-
-## Multi-Database Setup
-
-### Per-Tenant Database
-
-```typescript
-const tenantConnections = new Map<string, PrismaClient>();
-
-function getPrismaForTenant(tenantId: string) {
-  if (!tenantConnections.has(tenantId)) {
-    const client = new PrismaClient({
-      datasources: {
-        db: { url: getTenantDbUrl(tenantId) }
-      }
-    });
-    tenantConnections.set(tenantId, client);
-  }
-  return tenantConnections.get(tenantId)!;
-}
-
-function getAuthzForTenant(tenantId: string) {
-  return new AuthSystem({
-    storage: PrismaAdapter(getPrismaForTenant(tenantId)),
-    schema,
-  });
-}
-```
+For tenant databases, route an authenticated tenant to its own client and verify the schema and indexes on each database. Reuse clients from a bounded pool or registry. Cap total connections across tenants and workers. Close retired pools after requests finish. Creating a client per request or retaining an unbounded client map can exhaust database connections.
 
 ## Transactions
 
-On a root client, `write()` is atomic (Prisma 6/7 batch `$transaction`; Prisma 8
+On a root client, `write()` is atomic (Prisma 6/7 `$transaction`; Prisma 8
 `db.transaction`), and `withSnapshot` opens its own interactive transaction on
 a separate connection using `snapshotIsolationLevel` and `transactionOptions`.
 
@@ -490,7 +318,7 @@ await prisma.$transaction(async (tx) => {
   const authz = new AuthSystem({ storage: PrismaAdapter(tx), schema });
   const doc = await tx.document.create({ data: { /* ... */ } });
   await authz.allow({ who: user, toBe: "owner", onWhat: { type: "document", id: doc.id } });
-  if (!(await authz.check({ who: user, canThey: "edit", onWhat: doc, consistency: "strong" }))) {
+  if (!(await authz.check({ who: user, canThey: "edit", onWhat: { type: "document", id: doc.id }, consistency: "strong" }))) {
     throw new Error("forbidden");
   }
 });
@@ -505,49 +333,21 @@ await db.transaction(async (tx) => {
 }, { isolationLevel: "RepeatableRead", timeout: 10000 });
 ```
 
-When given a transaction client:
-
-- **No `withSnapshot`:** `consistency: "strong"` runs directly on `tx` instead of opening a separate connection.
-- **Sequential writes on `tx`:** `write()` runs its upserts in sequence on the caller's transaction, so they commit or roll back atomically with it. (In 0.6.x, `PrismaAdapter(tx)` threw `p.$transaction is not a function` on Prisma 6 and used `tx.$transaction([...])` on Prisma 7, which escaped caller rollbacks; both are fixed in 0.7.0.)
-- **Detection:** Prisma marks its own transaction clients (Prisma 6/7: an internal transaction symbol; Prisma 8: the `invalidated` flag on `tx`), and polizy treats a client with that mark as a transaction client. Any other client (a root client, an `$extends` client, or your own wrapper) is a root client: writes run in one transaction through its `$transaction` / `transaction()`, and it gets `withSnapshot`. Pass Prisma's `tx` itself, not a wrapper around it. An object that is neither (no transaction mark and no `$transaction` / `transaction()` method) is rejected when the adapter is created, because its writes could not be atomic.
+Pass Prisma's transaction client directly. The adapter omits `withSnapshot` on `tx` and runs every read and write on that transaction. Its isolation level governs `consistency: "strong"`. Verify that a rollback reverts application data, grants and catalog changes together. A wrapper that hides transaction identity can lose transaction-local behavior.
 
 ## Troubleshooting
 
-### "Table 'PolizyTuple' doesn't exist"
+### Missing table or generated client
 
-```bash
-# Check migration status
-npx prisma migrate status
-
-# Apply migrations
-npx prisma migrate deploy
-```
-
-### "Cannot find module '@prisma/client'"
-
-```bash
-npm install @prisma/client
-npx prisma generate
-```
+Verify the target database, schema, client import path and generated models. The Prisma 6/7 client must expose `polizyTuple` and the Prisma 8 contract must expose `orm.public.PolizyTuple`. Confirm that the generator output path matches the application's import.
 
 ### Unique constraint violation on writes
 
-You should not see one from `authz.allow()` / `storage.write()` — they upsert on
-the `@@unique` key, so re-granting the same triple just updates its condition.
-If you DO hit one:
+Check the actual constraint name in the database error. The adapter targets `@@unique([subjectType, subjectId, relation, objectType, objectId])`. Verify the full key in both the database and generated client. Check application code for writes that bypass the adapter.
 
-- **Missing constraint.** The upsert needs
-  `@@unique([subjectType, subjectId, relation, objectType, objectId])`. If you
-  see "no target for upsert" or a duplicate-row error, the constraint isn't in
-  the database — run `npx prisma migrate dev` (or `db push`).
-- **Duplicate rows from 0.2.x and earlier.** The constraint migration fails until you dedupe
-  pre-existing duplicates. Delete them first (see the migration guide), then
-  migrate.
-- **Hand-written `create`.** If your own code inserts tuples with `create`
-  instead of `upsert`, switch to `upsert` (see the Transactions section).
+### Changing conditions
 
-To change a grant's condition, just re-`allow()` it — the update is idempotent,
-no delete-first needed:
+Call `allow` on the same grant to replace the entire condition. Include every restriction that should still apply. This example assumes an expiry is the only restriction.
 
 ```typescript
 await authz.allow({
@@ -558,25 +358,8 @@ await authz.allow({
 });
 ```
 
-Remember: because the triple is the identity, a standing grant and a temporary
-grant on the **same** `(subject, relation, object)` can't coexist — they collapse
-into one. Model "standing + temporary" with **distinct relations** (e.g. `viewer`
-standing, `temp_viewer` time-boxed).
+For standing and temporary access on the same resource, map distinct relations to the action. For example, use `viewer` and `temp_viewer`.
 
 ### Slow queries
 
-1. Check indexes exist:
-   ```sql
-   SHOW INDEXES FROM PolizyTuple;
-   ```
-
-2. Analyze query plan:
-   ```sql
-   EXPLAIN ANALYZE
-   SELECT * FROM PolizyTuple
-   WHERE subjectType = 'user'
-   AND subjectId = 'alice'
-   AND relation = 'member';
-   ```
-
-3. Add missing indexes based on query patterns
+Compare actual statements and rows for grants, memberships, reverse reads and pages. Confirm indexes exist on the deployed database. See [PERFORMANCE.md](PERFORMANCE.md) for PostgreSQL examples and how to compare plans.

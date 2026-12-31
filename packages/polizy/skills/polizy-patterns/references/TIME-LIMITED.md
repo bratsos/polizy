@@ -28,11 +28,11 @@ await authz.allow({
 
 During `check()`, polizy evaluates:
 - If `validSince` is set and current time is before it → permission not yet active
-- If `validUntil` is set and current time is after it → permission expired
+- If `validUntil` is set and current time is at or after it → permission expired
 - Both must be satisfied for permission to be valid
 
-> **0.3.0: `allow()` is idempotent on `(subject, relation, object)`.** Re-granting
-> the same triple **overwrites** the existing condition instead of adding a row.
+> **`allow()` is idempotent on `(subject, relation, object)`.** Re-granting
+> the same triple with `when` **replaces** the entire condition. Omitting `when` preserves it.
 > So a *standing* grant and a *temporary* grant cannot coexist on the same triple
 > if they differ only by condition — model them as **distinct relations**
 > (e.g. `viewer` standing vs `temp_viewer` time-boxed). See
@@ -52,7 +52,7 @@ await authz.allow({
   }
 });
 
-// Permission is valid from now until end of March 31
+// The end boundary is exclusive.
 ```
 
 ### Starts On Date
@@ -242,7 +242,7 @@ async function grantProjectAccess(
 
 Because `allow()` is idempotent on `(subject, relation, object)`, you cannot keep
 a permanent grant and a temporary grant on the **same relation + resource** — the
-second write overwrites the first's condition. Model them as **distinct
+second write with `when` replaces the first condition. Model them as **distinct
 relations** so both rows exist independently.
 
 ```typescript
@@ -279,7 +279,7 @@ await authz.disallowAllMatching({ who: alice, was: "temp_editor", onWhat: projec
 ## Extending Access
 
 Because `allow()` is idempotent, extending is just a **re-grant on the same
-triple** — the condition is updated in place, no delete required:
+triple**. Preserve all predicates and the start time. Protect the read and write against concurrent revocation or renewal in the same transaction, for example using a row lock.
 
 ```typescript
 async function extendAccess(
@@ -291,7 +291,7 @@ async function extendAccess(
   const user = { type: "user", id: userId };
   const resource = { type: "resource", id: resourceId };
 
-  // Find the current grant to read its existing expiry
+  // Find the current grant to read its expiry
   const tuples = await authz.listTuples({
     subject: user,
     relation,
@@ -300,19 +300,20 @@ async function extendAccess(
 
   const currentTuple = tuples[0];
   if (!currentTuple) {
-    throw new Error("No existing access to extend");
+    throw new Error("No access to extend");
   }
 
-  const currentEnd = currentTuple.condition?.validUntil ?? new Date();
+  const currentEnd = currentTuple.condition?.validUntil;
+  if (!currentEnd || !Number.isFinite(currentEnd.getTime())) throw new Error("Missing or invalid expiry");
   const newEnd = new Date(currentEnd);
-  newEnd.setDate(newEnd.getDate() + additionalDays);
+  newEnd.setUTCDate(newEnd.getUTCDate() + additionalDays);
 
   // Re-allow the SAME (subject, relation, object): updates the condition in place
   await authz.allow({
     who: user,
     toBe: relation,
     onWhat: resource,
-    when: { validUntil: newEnd }
+    when: { ...currentTuple.condition, validUntil: newEnd }
   });
 
   return { newEndDate: newEnd };
@@ -321,65 +322,13 @@ async function extendAccess(
 
 ## Expired Permission Cleanup
 
-**Important:** Expired tuples remain in storage. They're ignored during checks but take up space.
+A tuple stops granting at `validUntil`. Cleanup is a storage and retention decision. A naive scan followed by `disallowAllMatching` per result can delete a grant renewed after the scan. Advancing an offset while deleting can skip rows.
 
-### Manual Cleanup
+For large stores, use a database-specific maintenance job. If expiry sweeps are frequent, consider a nullable typed expiry column or side table indexed by expiry and tuple ID. The bundled schema stores the condition as JSON. Maintain the projection atomically with every grant, re-grant and revoke.
 
-```typescript
-async function cleanupExpiredPermissions() {
-  const allTuples = await authz.listTuples({});
-  const now = new Date();
-  let cleaned = 0;
-
-  for (const tuple of allTuples) {
-    if (tuple.condition?.validUntil && tuple.condition.validUntil < now) {
-      await authz.disallowAllMatching({
-        who: tuple.subject,
-        was: tuple.relation,
-        onWhat: tuple.object
-      });
-      cleaned++;
-    }
-  }
-
-  console.log(`Cleaned up ${cleaned} expired permissions`);
-  return cleaned;
-}
-
-// Run periodically (e.g., daily cron job)
-```
-
-### With Pagination for Large Datasets
-
-```typescript
-async function cleanupExpiredPermissionsPaginated(batchSize = 100) {
-  let offset = 0;
-  let totalCleaned = 0;
-  const now = new Date();
-
-  while (true) {
-    const tuples = await authz.listTuples({}, { limit: batchSize, offset });
-    if (tuples.length === 0) break;
-
-    const expired = tuples.filter(
-      t => t.condition?.validUntil && t.condition.validUntil < now
-    );
-
-    for (const tuple of expired) {
-      await authz.disallowAllMatching({
-        who: tuple.subject,
-        was: tuple.relation,
-        onWhat: tuple.object
-      });
-    }
-
-    totalCleaned += expired.length;
-    offset += batchSize;
-  }
-
-  return totalCleaned;
-}
-```
+1. Select a bounded batch ordered by expiry and tuple ID with a fixed cutoff. Keep the tenant predicate.
+2. Delete only rows whose **current** expiry is valid and still at or before that cutoff. Apply the predicate in the delete or lock and recheck in the same transaction. Handle malformed data separately.
+3. Commit, record the actual affected count, then fetch the next batch without advancing an offset over deleted rows. Test concurrent renewals and revokes.
 
 ## Checking Time-Based Access
 
@@ -411,45 +360,9 @@ await authz.check({
 }); // false
 ```
 
-## Listing Expiring Permissions
+## Expiry notifications
 
-```typescript
-async function getExpiringPermissions(withinDays: number) {
-  const allTuples = await authz.listTuples({});
-  const now = new Date();
-  const threshold = new Date();
-  threshold.setDate(threshold.getDate() + withinDays);
-
-  return allTuples.filter(tuple => {
-    const expiry = tuple.condition?.validUntil;
-    return expiry && expiry > now && expiry <= threshold;
-  });
-}
-
-// Get permissions expiring in next 7 days
-const expiringSoon = await getExpiringPermissions(7);
-for (const tuple of expiringSoon) {
-  console.log(`${tuple.subject.id}'s ${tuple.relation} on ${tuple.object.id} expires ${tuple.condition.validUntil}`);
-}
-```
-
-## Notification System
-
-```typescript
-async function notifyExpiringAccess() {
-  const expiringIn7Days = await getExpiringPermissions(7);
-
-  for (const tuple of expiringIn7Days) {
-    await sendEmail({
-      to: await getUserEmail(tuple.subject.id),
-      subject: "Access Expiring Soon",
-      body: `Your ${tuple.relation} access to ${tuple.object.id} expires on ${tuple.condition.validUntil}`
-    });
-  }
-}
-
-// Run daily
-```
+Use a bounded query for the upcoming time window. Group eligible user IDs by tenant, fetch recipient details in one lookup per batch and queue notifications with an idempotency key containing the tuple ID and expiry. Recheck expiry before sending. A tuple can belong to a team, wildcard or role. A direct tuple's expiry does not imply that all access ends.
 
 ## Best Practices
 
@@ -473,7 +386,7 @@ await authz.allow({
   who: user,
   toBe: "editor",
   onWhat: resource
-  // No `when` = permanent
+  // New grant only. A re-grant without when preserves the stored condition.
 });
 ```
 
@@ -484,7 +397,7 @@ await authz.allow({
 when: { validUntil: new Date("2026-03-31") }
 
 // ✅ Good - explicit UTC
-when: { validUntil: new Date("2026-03-31T23:59:59Z") }
+when: { validUntil: new Date("2026-04-01T00:00:00Z") } // exclusive
 ```
 
 ### Don't: Expect two conditions on the same triple to stack

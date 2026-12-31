@@ -1,6 +1,6 @@
 ---
 name: polizy-schema
-description: Schema design guide for polizy authorization. Use when defining relations, actions, action mappings, hierarchy propagation, or modifying authorization models. Covers direct, group, and hierarchy relation types.
+description: Schema design guide for polizy authorization. Use when defining relations, actions, action mappings, hierarchy propagation, or modifying authorization models. Covers graph performance, direct, group, and hierarchy relation types.
 license: MIT
 metadata:
   author: bratsos
@@ -18,8 +18,12 @@ The schema is the heart of polizy. It defines your authorization model: what rel
 - User asks "what relations do I need for X"
 - User says "add new relation" or "add new action"
 - User is confused about relation types (direct vs group vs hierarchy)
-- User wants to modify their existing schema
+- User wants to modify a schema
 - User asks about `defineSchema` or `actionToRelations`
+
+## Cost of the model
+
+Model a shared audience once with reusable group memberships. Link children to a parent when access should follow the parent. Copying inherited grants onto each user changes revocation behavior. For large graphs, measure both deep denials and wide grants. Each extra relation, nested membership or ancestor can add work. Wildcard groups can broaden reverse listings. Declaring `fieldLevelObjects` anywhere in the schema can make listings verify candidates individually. Enable it only for intended base-to-field inheritance. See the [performance playbook](../polizy-storage/references/PERFORMANCE.md).
 
 ## Priority Table
 
@@ -27,9 +31,9 @@ The schema is the heart of polizy. It defines your authorization model: what rel
 |----------|----------|--------|
 | Critical | Choose correct relation types | Wrong type = broken inheritance |
 | Critical | Map all actions to defined relations | Dangling reference = `defineSchema` throws `SchemaError` at startup |
-| Critical | Declare `fieldLevelObjects` if you use `#` field ids | Omitted = `doc1#field` checks return false (secure default) |
+| Critical | Declare `fieldLevelObjects` if you use `#` field ids | Unlisted types treat `doc1#field` as a literal ID |
 | Important | Configure hierarchyPropagation | Without it, no parent→child inheritance |
-| Important | Name multiple group/hierarchy relations clearly | Write APIs need `as` to disambiguate |
+| Important | Name multiple group/hierarchy relations clearly | Disambiguate writes with `as` or a configured default |
 | Important | Use semantic names | Clarity for future maintainers |
 | Optional | Keep schema minimal | Start simple, expand as needed |
 
@@ -74,12 +78,9 @@ const schema = defineSchema({
 });
 ```
 
-> **0.3.0 — `defineSchema` throws.** If an action maps to an undefined relation,
-> or `hierarchyPropagation` references an undefined action, `defineSchema` throws
-> a `SchemaError` at definition time (it no longer `console.warn`s and continues).
-> This catches dangling references the moment your app boots.
->
-> > **0.6.0 — Partial hierarchyPropagation.** The `hierarchyPropagation` map may be partial (no empty-array padding needed for actions that do not propagate). Invalid keys or values continue to fail at compile time.
+`defineSchema` throws `SchemaError` if an action references an undefined relation
+or `hierarchyPropagation` references an undefined action. List only the actions that
+propagate in `hierarchyPropagation`. TypeScript checks both keys and values.
 
 ## Relation Types Quick Reference
 
@@ -200,9 +201,9 @@ Need child resources to inherit parent permissions?
   → Configure hierarchyPropagation
 ```
 
-## Multiple Group / Hierarchy Relations (0.3.0)
+## Multiple Group / Hierarchy Relations
 
-A schema can now declare **more than one** `group` relation and/or **more than
+A schema can declare **more than one** `group` relation and/or **more than
 one** `hierarchy` relation. `check()` traverses all of them. This lets you model
 distinct membership/containment axes — e.g. team membership *and* org
 membership, or a document's folder parent *and* its owning org.
@@ -231,10 +232,9 @@ const schema = defineSchema({
 });
 ```
 
-**Disambiguating writes with `as`.** When the schema has more than one relation
-of a kind, the write APIs can't guess which to use, so you pass `as`. With
-exactly one (the common case) `as` is inferred. Omitting it when it's ambiguous
-throws a `SchemaError`.
+**Disambiguating writes with `as`.** Specify a relation with `as` or configure
+`defaultGroupRelation` and `defaultHierarchyRelation`. Polizy infers a single
+eligible relation and throws `SchemaError` if the choice is ambiguous.
 
 ```typescript
 // Ambiguous → must specify which group/hierarchy relation
@@ -247,19 +247,14 @@ await authz.setParent({ child: folder, parent: org, as: "orgParent" });
 await authz.removeMember({ member: user, group: team, as: "member" });
 ```
 
-`as` is type-checked against your declared relation names — passing a relation
-that isn't of the right kind (or doesn't exist) is a compile-time error and, at
-runtime, a `SchemaError`.
+TypeScript checks the declared relation name. Polizy validates the relation kind at runtime and throws `SchemaError` on a mismatch.
 
 ## Runtime Custom Roles (withRoleScaffold)
 
 Reserve distinct names for the assignee group and each generated capability. A collision between `assigneeRelation` and a generated `cap_<action>` raises `SchemaError`.
 
-**0.5.0** lets end users define their own named roles **at runtime** — without a
-schema change — as long as those roles bundle the **existing**, type-safe action
-vocabulary (the common "permissions matrix": new role columns, fixed permission
-rows). `withRoleScaffold` merges a generic role scaffold into your schema while
-**preserving its literal types**. It adds, exactly once:
+Runtime roles bundle actions from your schema. `withRoleScaffold` preserves
+literal types and adds the following elements.
 
 - a `role` object type,
 - a reserved `assignee` **group** relation (`user --assignee--> role`),
@@ -271,11 +266,9 @@ Defaults: `roleType: "role"`, `assigneeRelation: "assignee"`, `capPrefix: "cap_"
 collides, a `cap_<action>` relation collides, or a grantable action isn't already
 present in `actionToRelations`.
 
-A custom role resolves on the **unchanged engine** as ordinary tuples —
-`user --assignee(group)--> role --cap_<action>(direct)--> resource` — and you
-check it with the ordinary `check()`. There is **no new verb** and no new storage
-table for the roles themselves (the optional `PolizyRole` catalog is metadata
-only; the engine never reads it).
+`check()` follows assignment and capability tuples from the user through the
+role to the resource. The optional `PolizyRole` catalog holds metadata and
+stays off the authorization path.
 
 Grantable actions stay **literal-typed**: `GrantableAction<S>` is the compile-time
 union of scaffolded actions, so `defineRole({ can })`, `grantToRole(role, action)`,
@@ -291,7 +284,7 @@ const base = defineSchema({
     owner: { type: "direct" },
     editor: { type: "direct" },
     viewer: { type: "direct" },
-    member: { type: "group" },       // existing team membership
+    member: { type: "group" },       // team membership
     parent: { type: "hierarchy" },
   },
   actionToRelations: {
@@ -306,27 +299,22 @@ const base = defineSchema({
 const schema = withRoleScaffold(base, {
   grantable: ["edit", "view", "delete"],
 });
-// schema now has: a `role` type, an `assignee` group relation, and
+// The scaffold defines a `role` type, an `assignee` group relation, and
 // cap_edit / cap_view / cap_delete direct relations appended to those actions.
 
 const authz = new AuthSystem({
   schema,
   storage,
-  // The scaffold added a SECOND group relation (`assignee`), so addMember/
-  // removeMember can no longer infer the group. Pin your existing group:
+  // Optional explicit default. Inference excludes the reserved assignee relation.
   defaultGroupRelation: "member",
 });
 ```
 
-### New AuthSystem config (0.5.0, all backward compatible)
+### AuthSystem configuration
 
-- **`defaultGroupRelation?`** — the relation `addMember`/`removeMember` use when no
-  `as` is given and the schema declares **more than one** group relation. The
-  scaffold's `assignee` relation is **auto-excluded** from group inference, so a
-  schema that previously had exactly one group relation keeps inferring it after
-  opting into the scaffold (this is why the scaffold is non-breaking). If you also
-  add your own extra group relations, set `defaultGroupRelation` to keep existing
-  `addMember` calls working without `as`.
+- **`defaultGroupRelation?`** — the relation `addMember` and `removeMember` use
+  when `as` is omitted. Inference excludes the scaffold's reserved `assignee`
+  relation. Set a default when multiple eligible group relations are present.
 - **`defaultHierarchyRelation?`** — same idea for `setParent`/`removeParent` when
   there is more than one hierarchy relation.
 - **`nonSubjectTypes?`** — object types that must NOT surface in `listSubjects`
@@ -336,19 +324,14 @@ const authz = new AuthSystem({
 Passing a `defaultGroupRelation`/`defaultHierarchyRelation` that isn't a relation
 of that kind throws `SchemaError` at construction.
 
-### Wildcard membership now propagates through groups
+### Wildcard membership through groups
 
-Assigning `everyone(type)` to a group/role (e.g. assigning every `user` to a role)
-now grants every subject of that type through group recursion — honored in
-`check()`, `explain()`, and `listAccessibleObjects`. (Previously wildcard members
-were silently ignored during group traversal.)
+Assigning `everyone(type)` to a group or role grants its permissions to every
+subject of that type. This applies to `check()`, `explain()` and
+`listAccessibleObjects`. See [Runtime roles](../polizy-patterns/references/RUNTIME-ROLES.md)
+for `RoleRegistry` and catalog examples.
 
-> The ergonomic, typed `RoleRegistry` (defineRole / grantToRole / assignRole /
-> permissionMatrix, etc.) and the catalog stores live in **polizy-patterns** — see
-> [RUNTIME-ROLES.md](../polizy-patterns/references/RUNTIME-ROLES.md) for the full
-> end-user-custom-roles recipe.
-
-## Field-Level Objects (0.3.0)
+## Field-Level Objects
 
 For field-enabled types, writes validate both endpoints. A malformed ID such as `#title` or `doc1#` raises `SchemaError` even when it appears as a member or child. `allowMany` validates the whole batch before writing any grant.
 
@@ -357,9 +340,7 @@ Field-level identifiers let an object id carry a field after the separator
 authorizes its fields (`doc1#summary`) — via direct, group, **and** hierarchy
 paths — while a grant on a specific field stays scoped to that field.
 
-In 0.3.0 this is **opt-in**: only types listed in `fieldLevelObjects` split on
-the separator. Types not listed never split, so ids that naturally contain `#`
-can't accidentally leak access (the secure default).
+Field IDs are opt-in. Only types listed in `fieldLevelObjects` split on the separator. All other types treat `#` as a literal character.
 
 ```typescript
 const schema = defineSchema({
@@ -396,7 +377,7 @@ missing context value or type mismatch fails the predicate).
 ```typescript
 type Condition = {
   validSince?: Date;          // time window (inclusive lower bound)
-  validUntil?: Date;          // time window (inclusive upper bound)
+  validUntil?: Date;          // time window (exclusive upper bound)
   attributes?: AttributePredicate[]; // ALL must pass (logical AND)
 };
 
@@ -406,27 +387,24 @@ type AttributePredicate =
   | { attribute: string; operator: "gt" | "gte" | "lt" | "lte"; value: number };
 ```
 
-> **0.6.0 — Strong Predicate Type-safety.** `AttributePredicate` is now a discriminated union based on the comparison operator. Operations like `eq`/`ne` enforce a scalar type, `in`/`nin` enforce an array type, and inequality operators (`gt`/`gte`/`lt`/`lte`) enforce a number type at compile time. Invalid predicates (e.g. `eq` with an array, which was always false at runtime) are now compile errors.
+TypeScript checks the value against the comparison operator. Use a scalar for `eq` and `ne`, an array for `in` and `nin`, and a number for inequalities.
 
 ```typescript
-// Time-boxed grant
+// Grant engineering one hour of access.
 await authz.allow({
   who: user, toBe: "viewer", onWhat: doc,
-  when: { validUntil: new Date(Date.now() + 3_600_000) },
-});
-
-// Attribute-gated grant (evaluated against the check-time context)
-await authz.allow({
-  who: user, toBe: "viewer", onWhat: doc,
-  when: { attributes: [{ attribute: "department", operator: "eq", value: "engineering" }] },
+  when: {
+    validUntil: new Date(Date.now() + 3_600_000),
+    attributes: [{ attribute: "department", operator: "eq", value: "engineering" }],
+  },
 });
 await authz.check({ who: user, canThey: "view", onWhat: doc,
   context: { department: "engineering" } }); // true
 ```
 
 **Schema-design implication:** `allow()` is idempotent on
-`(subject, relation, object)`, so a re-grant updates the condition instead of
-creating a second tuple. A temporary and a standing grant that differ **only** by
+`(subject, relation, object)`. Supplying `when` replaces the condition. Omitting
+it preserves the condition. Temporary and standing grants that differ **only** by
 condition therefore can't coexist on the same triple — model "temporary +
 standing" as **distinct relations** (e.g. `viewer` standing, `temp_viewer`
 time-boxed). See [polizy-patterns](../polizy-patterns/SKILL.md) for the recipe.
@@ -438,67 +416,18 @@ time-boxed). See [polizy-patterns](../polizy-patterns/SKILL.md) for the recipe.
 | Action references undefined relation | `defineSchema` throws `SchemaError` at startup | Define the relation, or remove it from the action's array |
 | `hierarchyPropagation` references undefined action | `defineSchema` throws `SchemaError` at startup | Use only actions that exist in `actionToRelations` |
 | Action not listed in actionToRelations | `check()` returns false (unknown action denies) | Add the action and map it to relations |
-| No `member: { type: "group" }` | `addMember()` throws `SchemaError` | Add a group relation to schema |
-| No `parent: { type: "hierarchy" }` | `setParent()` throws `SchemaError` | Add a hierarchy relation to schema |
-| >1 group/hierarchy relation, no `as` | `addMember()`/`setParent()` throws `SchemaError` | Pass `as: "..."` to disambiguate |
-| Opted into the scaffold + own extra group relation, `addMember` throws "multiple group relations" | `addMember()` can't infer the group | Set `defaultGroupRelation: "member"` on `AuthSystem` (or pass `as`) |
+| No group relation | `addMember()` throws `SchemaError` | Add a group relation to schema |
+| No hierarchy relation | `setParent()` throws `SchemaError` | Add a hierarchy relation to schema |
+| Several eligible group or hierarchy relations and no default | `addMember()` or `setParent()` throws `SchemaError` when `as` is omitted | Pass `as` or configure `defaultGroupRelation` or `defaultHierarchyRelation` |
 | Scaffolding an action not in `actionToRelations` | `withRoleScaffold` throws `SchemaError` | Only list `grantable` actions that already exist in `actionToRelations` |
-| Using `#` ids without `fieldLevelObjects` | `doc1#field` checks return false | Add the type to `fieldLevelObjects` |
+| Using `#` ids without `fieldLevelObjects` | `doc1#field` is a literal ID with no base fallback | Add the type to `fieldLevelObjects` |
 | Missing hierarchyPropagation | Parent permissions don't flow to children | Add hierarchyPropagation config |
 | Using generic names ("access") | Can't distinguish read/write | Use semantic names (viewer, editor) |
-
-## Schema Evolution
-
-When adding to an existing schema:
-
-```typescript
-// v1: Basic
-const schemaV1 = defineSchema({
-  relations: {
-    owner: { type: "direct" },
-    viewer: { type: "direct" },
-  },
-  actionToRelations: {
-    edit: ["owner"],
-    view: ["owner", "viewer"],
-  },
-});
-
-// v2: Add editor role
-const schemaV2 = defineSchema({
-  relations: {
-    owner: { type: "direct" },
-    editor: { type: "direct" },  // NEW
-    viewer: { type: "direct" },
-  },
-  actionToRelations: {
-    edit: ["owner", "editor"],  // UPDATED
-    view: ["owner", "editor", "viewer"],  // UPDATED
-  },
-});
-
-// v3: Add groups
-const schemaV3 = defineSchema({
-  relations: {
-    owner: { type: "direct" },
-    editor: { type: "direct" },
-    viewer: { type: "direct" },
-    member: { type: "group" },  // NEW
-  },
-  actionToRelations: {
-    edit: ["owner", "editor"],
-    view: ["owner", "editor", "viewer"],
-  },
-});
-```
-
-**Important:** Existing tuples remain valid when you add new relations/actions. No migration needed.
 
 ## Related Skills
 
 - [polizy-patterns](../polizy-patterns/SKILL.md) - Scenario recipes: team access, folder inheritance, field-level permissions, temporary/ABAC grants, revocation
 - [polizy-troubleshooting](../polizy-troubleshooting/SKILL.md) - Schema debugging
-- [migrations/README.md](../polizy/migrations/README.md) - Version upgrade router
 
 ## References
 

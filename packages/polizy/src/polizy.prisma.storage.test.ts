@@ -3,13 +3,14 @@ import { execSync } from "node:child_process";
 import { after, afterEach, before, describe, it } from "node:test";
 import { PrismaClient } from "../prisma/client-generated/index.js";
 import { PrismaAdapter } from "./polizy.prisma.storage.ts";
-
 import {
   defineStorageAdapterTestSuite,
   type TestObject as SharedTestObject,
   type TestSubject as SharedTestSubject,
   type StorageAdapterTestContext,
 } from "./polizy.storage.shared-tests.ts";
+import { AuthSystem } from "./polizy.ts";
+import { defineSchema } from "./types.ts";
 
 const setupTestDatabase = () => {
   try {
@@ -29,6 +30,7 @@ const setupTestDatabase = () => {
 
 describe("PrismaStorageAdapter Tests", () => {
   let prisma: PrismaClient;
+  const statements: string[] = [];
 
   before(() => {
     if (!process.env.DATABASE_URL) {
@@ -37,7 +39,11 @@ describe("PrismaStorageAdapter Tests", () => {
       );
     }
 
-    prisma = new PrismaClient();
+    const client = new PrismaClient({
+      log: [{ level: "query", emit: "event" }],
+    });
+    client.$on("query", (event) => statements.push(event.query));
+    prisma = client;
     setupTestDatabase();
   });
 
@@ -55,6 +61,157 @@ describe("PrismaStorageAdapter Tests", () => {
   };
 
   defineStorageAdapterTestSuite("PrismaStorageAdapter", prismaTestContext);
+
+  describe("set-based storage operations", () => {
+    const tuples = Array.from({ length: 257 }, (_, i) => ({
+      subject: { type: "user", id: `user${i}` },
+      relation: "viewer",
+      object: { type: "document", id: "page" },
+    }));
+    afterEach(async () => {
+      await prisma.polizyTuple.deleteMany({});
+    });
+
+    it("bounds actual SQL statements by chunks and leaves empty batches idle", async () => {
+      const adapter = PrismaAdapter(prisma);
+      assert.ok(adapter.findTuplesBatch);
+      statements.length = 0;
+      const batch = {
+        by: "subject",
+        type: "user",
+        ids: tuples.map((t) => t.subject.id),
+      } as const;
+      assert.deepEqual(await adapter.write([]), []);
+      assert.deepEqual(
+        await adapter.findTuplesBatch({ ...batch, ids: [] }),
+        [],
+      );
+      assert.deepEqual(
+        await adapter.findTuplesBatch({ ...batch, relations: [] }),
+        [],
+      );
+      assert.deepEqual(await adapter.findTuples({}, { limit: 0 }), []);
+      assert.equal(statements.length, 0);
+
+      const stored = await adapter.write(tuples);
+      assert.deepEqual(
+        stored.map((t) => t.subject.id),
+        batch.ids,
+      );
+      assert.equal(statements.filter((q) => q.startsWith("INSERT")).length, 3);
+      assert.equal(statements.filter((q) => q.startsWith("SELECT")).length, 3);
+
+      statements.length = 0;
+      assert.deepEqual(await adapter.write(tuples), stored);
+      assert.equal(statements.filter((q) => q.startsWith("SELECT")).length, 3);
+      assert.ok(!statements.some((q) => /^(INSERT|UPDATE)/.test(q)));
+
+      statements.length = 0;
+      const rows = await adapter.findTuplesBatch({
+        ...batch,
+        ids: [...batch.ids, "user0"],
+        relations: ["viewer", "editor"],
+      });
+      assert.deepEqual(
+        rows.map((t) => t.id).sort(),
+        stored.map((t) => t.id).sort(),
+      );
+      assert.equal(statements.length, 2);
+      assert.ok(statements.every((q) => q.includes(" IN ")));
+
+      statements.length = 0;
+      await adapter.findSubjects({ type: "document", id: "page" }, "viewer");
+      await adapter.findObjects({ type: "user", id: "user0" }, "viewer");
+      assert.equal(statements.length, 2);
+      assert.ok(statements.every((q) => !/condition|DISTINCT/i.test(q)));
+    });
+
+    it("checks distinct objects in two SELECTs with live and snapshot readers", async () => {
+      const storage = PrismaAdapter(prisma);
+      const schema = defineSchema({
+        relations: { viewer: { type: "direct" } },
+        actionToRelations: { view: ["viewer"] },
+      });
+      const authz = new AuthSystem({ storage, schema });
+      const who = { type: "user", id: "viewer" };
+      const requests = tuples.map(({ subject }) => ({
+        who,
+        canThey: "view" as const,
+        onWhat: { type: "document", id: subject.id },
+      }));
+      await storage.write(
+        requests.map(({ onWhat }) => ({
+          subject: who,
+          relation: "viewer",
+          object: onWhat,
+        })),
+      );
+      for (const consistency of ["default", "strong"] as const) {
+        statements.length = 0;
+        assert.deepEqual(
+          await authz.checkMany(requests, { consistency }),
+          requests.map(() => true),
+        );
+        assert.equal(
+          statements.filter((q) => q.startsWith("SELECT")).length,
+          2,
+        );
+      }
+    });
+
+    it("keeps condition history and tuple IDs on mixed inserts, re-grants and updates", async () => {
+      const adapter = PrismaAdapter(prisma);
+      const [first, second] = tuples;
+      assert.ok(first && second);
+      const earlier = { validUntil: new Date("2030-01-01T00:00:00.000Z") };
+      const later = { validUntil: new Date("2040-01-01T00:00:00.000Z") };
+      const [initial] = await adapter.write([{ ...first, condition: earlier }]);
+      assert.ok(initial);
+      const saved = await adapter.write([
+        second,
+        first,
+        { ...first, condition: later },
+        first,
+        { ...second, condition: earlier },
+      ]);
+      assert.deepEqual(
+        saved.map((t) => t.condition),
+        [undefined, earlier, later, later, earlier],
+      );
+      assert.deepEqual(
+        saved.map((t) => t.id),
+        [saved[0]?.id, initial.id, initial.id, initial.id, saved[0]?.id],
+      );
+      assert.deepEqual(await adapter.findTuples({ condition: later }), [
+        saved[2],
+      ]);
+      const batch = { by: "object", type: "document", ids: ["page"] } as const;
+      assert.ok(adapter.withSnapshot);
+      await adapter.withSnapshot(async (reader) => {
+        assert.ok(reader.findTuplesBatch);
+        assert.deepEqual(
+          await reader.findTuplesBatch(batch),
+          await reader.findTuples({ object: first.object }),
+        );
+        assert.deepEqual(
+          await reader.findTuplesBatch({
+            ...batch,
+            relations: Array.from({ length: 1000 }, (_, i) => `x${i}`),
+          }),
+          [],
+        );
+      });
+    });
+
+    it("rolls back all chunks if the last chunk fails", async () => {
+      const adapter = PrismaAdapter(prisma);
+      const first = tuples[0];
+      assert.ok(first);
+      const invalid = { ...first, relation: undefined as never };
+      await assert.rejects(adapter.write([...tuples.slice(0, 128), invalid]));
+      assert.equal(await prisma.polizyTuple.count(), 0);
+    });
+  });
 
   describe("bound to an interactive transaction", () => {
     afterEach(async () => {

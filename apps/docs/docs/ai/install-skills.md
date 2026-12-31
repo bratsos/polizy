@@ -27,7 +27,7 @@ node_modules/polizy/skills/
 
 ## Method 1: Project-Level Installation (Recommended)
 
-Installing skills at the project level ensures that any team member working on the repository will automatically have the polizy skills available when running their agent inside the project workspace. Project-level skills are committed to version control.
+Commit project-level skills to share them with teammates who use the same agent.
 
 For Claude Code, project-level skills are loaded from the `.claude/skills/` folder at the root of your project.
 
@@ -53,7 +53,7 @@ git commit -m "docs: add polizy agent skills"
 
 ## Method 2: Symlinking the Skills (Keep in Sync)
 
-If you prefer to always track the installed version of the skills without copying them again when you update the `polizy` package, symlink them instead. This is particularly useful because the version-aware upgrade guides inside the skills stay in sync with the installed version of `polizy`.
+A symlink lets your agent read the skills directly from the installed package. Keep these absolute links local to your machine.
 
 Run the following from your project root. It links each skill using an absolute path, so the links resolve correctly from inside `.claude/skills/`:
 

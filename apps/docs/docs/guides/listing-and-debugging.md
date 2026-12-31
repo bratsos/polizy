@@ -56,7 +56,7 @@ If you need to know who has access to a particular resource (for example, to dis
 
 With `maxDepthBehavior: "throw"` (the default), `listSubjects`, `countSubjects` and `someoneCan` can raise `MaxDepthExceededError` when a valid parent path leads to a new ancestor beyond the depth limit. A cycle back to an already visited object and action does not count as truncation. In `"deny"` mode, results are limited to paths within the depth budget.
 
-Like `listAccessibleObjects`, `listSubjects` supports stable pagination via `limit` and `offset` parameters, which are applied after a stable, deterministic sort of the matched subjects.
+Both graph listings apply `limit` and `offset` after resolving and ordering matches. Repeating the listing for each page repeats graph work. For rows already selected by your application, [batch checks on a bounded page](../performance/overview.md#batch-at-the-request-boundary). Reuse `accessible[i].actions` when the listing already supplied the actions.
 
 ```ts
 const subjects = await authz.listSubjects({
@@ -77,7 +77,7 @@ console.log(subjects);
 
 ## 3. Existence & Counts (`someoneCan`, `countSubjects`, `countAccessibleObjects`)
 
-Often you don't need the full list — just a yes/no or a number. `someoneCan` returns a boolean and **short-circuits** at the first qualifying subject; `countSubjects` / `countAccessibleObjects` return the size of the same sets `listSubjects` / `listAccessibleObjects` would return. A wildcard grant (`everyone(type)`) counts as a single entry.
+Often you don't need the full list — just a yes/no or a number. `someoneCan` returns a boolean and can stop at a qualifying subject. Field-enabled schemas may still need to verify candidates. The methods `countSubjects` / `countAccessibleObjects` return the size of the same sets `listSubjects` / `listAccessibleObjects` would return. A wildcard grant (`everyone(type)`) counts as a single entry.
 
 :::note[Counts are Unpaginated]
 
@@ -86,15 +86,16 @@ The count APIs (`countSubjects` and `countAccessibleObjects`) always count the c
 :::
 
 ```ts
-// Is this document shared with anyone? (stops at the first match)
+// Is this document shared with any user?
 const isShared = await authz.someoneCan({
   canThey: "view",
   onWhat: { type: "document", id: "doc1" },
   ofType: "user", // optional — same filters as listSubjects
 });
 
-// How many users can view it?
+// How many user entries can view it?
 const viewerCount = await authz.countSubjects({
+  ofType: "user",
   canThey: "view",
   onWhat: { type: "document", id: "doc1" },
 });
@@ -108,7 +109,7 @@ const docCount = await authz.countAccessibleObjects({
 
 :::tip[Large or remote stores & Read Scopes]
 
-`listSubjects`, `listAccessibleObjects`, `someoneCan`, the counts, and `checkMany` all accept `preload: true`, which fetches the tuple set in one read and resolves in memory. 
+`listSubjects`, `listAccessibleObjects`, `someoneCan`, the counts, and `checkMany` all accept `preload: true`, which fetches the tuple set in one read and resolves in memory. This loads every visible tuple, even for a small page. Measure memory and transfer cost before enabling it.
 
 When executing queries inside a `withReadScope` block, the scope provides access to the following operations: `check`, `checkMany`, `explain`, `listAccessibleObjects`, `listSubjects` (with pagination), `someoneCan`, `countSubjects`, and `countAccessibleObjects`. Raw storage actions like `listTuples` are not part of read scopes. See **[Read Scopes](../performance/read-scopes.md)**.
 
@@ -209,3 +210,14 @@ Output:
 ]
 */
 ```
+
+To inspect several relations together, pass an array. For example, this fetches direct grants for either relation on one document.
+
+```ts
+const grants = await authz.listTuples({
+  object: { type: "document", id: "doc1" },
+  relation: ["owner", "editor"],
+});
+```
+
+For raw `authz.listTuples`, a string `relation` or no relation delegates pagination to `findTuples`. A relation array matches **any** listed relation. An empty array matches nothing and a single distinct relation uses the ordinary storage path. With multiple relations, exactly one bare endpoint, no condition filter and a batch-capable adapter, the engine can send the relation set to `findTuplesBatch`. Otherwise it loads rows matching the remaining filters and filters multiple relations locally. This can load the entire table without an endpoint. Multiple distinct relations always paginate in memory. Use one selective scalar relation for large paginated audits where practical. Raw rows can include expired grants and omit inherited access.

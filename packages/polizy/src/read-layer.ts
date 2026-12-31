@@ -1,5 +1,5 @@
 import { deepEqual } from "fast-equals";
-import type { ReadOnlyStorage } from "./polizy.storage.ts";
+import type { ReadOnlyStorage, TupleBatch } from "./polizy.storage.ts";
 import type {
   AnyObject,
   InputTuple,
@@ -19,6 +19,7 @@ export type { ReadOnlyStorage };
  */
 export interface Reader<S extends SubjectType, O extends ObjectType> {
   identity(value: { type: string; id: string }): string;
+  warm?(filters: Partial<InputTuple<S, O>>[]): Promise<void>;
   findTuples(filter: Partial<InputTuple<S, O>>): Promise<StoredTuple<S, O>[]>;
   findSubjects(
     object: AnyObject<O>,
@@ -32,8 +33,10 @@ export interface Reader<S extends SubjectType, O extends ObjectType> {
   ): Promise<AnyObject<O>[]>;
 }
 
+// Length-prefix both components so arbitrary delimiters and variant suffixes
+// cannot merge different principals or resources.
 const objKey = (o: { type: string; id: string }) =>
-  JSON.stringify([o.type, o.id]);
+  `${o.type.length}:${o.type}${o.id.length}:${o.id}`;
 
 function matches<S extends SubjectType, O extends ObjectType>(
   t: StoredTuple<S, O>,
@@ -59,43 +62,41 @@ function matches<S extends SubjectType, O extends ObjectType>(
  */
 type CachedSet<S extends SubjectType, O extends ObjectType> = {
   all: StoredTuple<S, O>[];
-  byRelation: Map<string, StoredTuple<S, O>[]>;
-  bySubject: Map<string, StoredTuple<S, O>[]>;
-  byObject: Map<string, StoredTuple<S, O>[]>;
+  byRelation?: Map<string, StoredTuple<S, O>[]>;
+  bySubject?: Map<string, StoredTuple<S, O>[]>;
+  byObject?: Map<string, StoredTuple<S, O>[]>;
 };
 
+export type GrantRelations = {
+  names: readonly string[];
+  lookup: ReadonlyMap<string, readonly string[]>;
+};
+
+type Pending<S extends string, O extends string> = {
+  by: TupleBatch["by"];
+  type: string;
+  relations?: readonly string[];
+  ranges: Map<string, PromiseWithResolvers<StoredTuple<S, O>[]>>;
+};
+
+export const isBare = (value: { type: string; id: string }) =>
+  Object.keys(value).length === 2 &&
+  Object.hasOwn(value, "type") &&
+  Object.hasOwn(value, "id");
+
 /**
- * Per-operation read layer that turns the engine's chatty point lookups into a
- * few broad range reads, then resolves in memory ("fetch-then-resolve").
- *
- * The engine asks tiny questions — `findTuples({subject, relation, object})`
- * ("does this one edge exist?") — over and over, re-fetching invariants like a
- * subject's group memberships on every recursion. For one logical operation the
- * tuple set is stable, so we instead fetch a covering range once (everything on
- * that object, or one relation of that subject — see `plan`), cache it, and
- * filter in memory. `findSubjects`/`findObjects` derive from the same cache, so
- * the whole operation shares one set of reads. On a measured workload this
- * collapsed 177 storage reads to single digits with identical results.
- *
- * Correctness: the engine never filters by `condition` in a read (it evaluates
- * conditions itself), so the in-memory `matches` only needs subject/relation/
- * object equality — exactly the adapters' filter semantics.
+ * One operation owns one range cache, including any in-flight promises. The
+ * adapter always comes from this reader's snapshot (or live storage). Cache
+ * tuples, never decisions, so callers can use different condition contexts.
  */
 export class ReadCache<S extends SubjectType, O extends ObjectType>
   implements Reader<S, O>
 {
   private readonly variants = new Map<string, { type: string; id: string }[]>();
 
-  // A range read is filtered at the adapter, before matches() runs. Never
-  // reuse a narrower result for a different object with the same type and id.
   identity(value: { type: string; id: string }): string {
     const base = objKey(value);
-    if (
-      Object.keys(value).length === 2 &&
-      Object.hasOwn(value, "type") &&
-      Object.hasOwn(value, "id")
-    )
-      return base;
+    if (isBare(value)) return base;
     let bucket = this.variants.get(base);
     if (!bucket) {
       bucket = [];
@@ -106,99 +107,188 @@ export class ReadCache<S extends SubjectType, O extends ObjectType>
   }
 
   private readonly sets = new Map<string, Promise<CachedSet<S, O>>>();
+  private readonly pending = new Map<string, Pending<S, O>>();
   private readonly storage: ReadOnlyStorage<S, O>;
-  /** Ephemeral, request-scoped tuples evaluated as if stored (read-your-writes). */
-  private readonly contextual: StoredTuple<S, O>[];
+  private readonly contextual?: CachedSet<S, O>;
+  readonly warm?: Reader<S, O>["warm"];
+  private readonly grants?: GrantRelations;
 
   constructor(
     storage: ReadOnlyStorage<S, O>,
     contextual: StoredTuple<S, O>[] = [],
+    grants?: GrantRelations,
   ) {
     this.storage = storage;
-    this.contextual = contextual;
+    if (storage.findTuplesBatch)
+      this.warm = async (filters) => {
+        await Promise.all(filters.map((f) => this.range(f)));
+      };
+    this.grants = grants;
+    if (contextual.length) this.contextual = this.index(contextual);
   }
 
-  /**
-   * Map a filter to the cached set that answers it, and the storage query that
-   * fills that set on a miss. Reads are keyed on the side whose size is
-   * bounded, as Zanzibar-style resolvers do:
-   *
-   * - a filter naming an object reads that object's whole set (every subject
-   *   and relation on it, wildcard grants included) — bounded by who was
-   *   granted access to that one thing;
-   * - a filter naming a subject and a relation reads just that relation for
-   *   the subject (its group memberships, an object's parent links) — bounded
-   *   by the subject's groups or parents;
-   * - a bare subject reads the subject's whole set (`listAccessibleObjects`).
-   *
-   * A subject's whole set is never fetched for a check, so a subject holding
-   * thousands of unrelated tuples (a prolific creator) costs the same as one
-   * holding a few. A set already cached by a wider key is reused first.
-   */
-  private plan(f: Partial<InputTuple<S, O>>): {
-    key: string;
-    query: Partial<InputTuple<S, O>>;
-  } {
-    if (f.subject) {
-      const sKey = `s:${this.identity(f.subject)}`;
-      if (this.sets.has(sKey)) return { key: sKey, query: {} };
-      if (f.object)
-        return {
-          key: `o:${this.identity(f.object)}`,
-          query: { object: f.object },
-        };
-      if (f.relation)
-        return {
-          key: `sr:${sKey}\u0000${f.relation}`,
-          query: { subject: f.subject, relation: f.relation },
-        };
-      return { key: sKey, query: { subject: f.subject } };
+  // Limit simultaneous adapter calls even when a scope issues many independent
+  // requests or the adapter only implements single-key reads.
+  private active = 0;
+  private readonly waiting: (() => void)[] = [];
+  private async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= 16)
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    else this.active++;
+    try {
+      return await fn();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
     }
-    if (f.object)
-      return {
-        key: `o:${this.identity(f.object)}`,
-        query: { object: f.object },
-      };
-    if (f.relation)
-      return { key: `r:${f.relation}`, query: { relation: f.relation } };
-    return { key: "*", query: {} };
+  }
+
+  // A single microtask gathers siblings from checkMany or a traversal frontier.
+  // Partition rows once, preserving each ID's order, including empty buckets.
+  private enqueue(
+    by: TupleBatch["by"],
+    value: { type: string; id: string },
+    relations?: readonly string[],
+  ) {
+    const { type, id } = value;
+    const key = JSON.stringify([
+      by,
+      type,
+      relations && relations === this.grants?.names ? "grants" : relations,
+    ]);
+    let batch = this.pending.get(key);
+    if (!batch) {
+      const group: Pending<S, O> = { by, type, relations, ranges: new Map() };
+      batch = group;
+      this.pending.set(key, group);
+      queueMicrotask(() => {
+        if (this.pending.get(key) === group) this.pending.delete(key);
+        void this.flush(group);
+      });
+    }
+    const prior = batch.ranges.get(id);
+    if (prior) return prior.promise;
+    const range = Promise.withResolvers<StoredTuple<S, O>[]>();
+    batch.ranges.set(id, range);
+    if (batch.ranges.size === 256) this.pending.delete(key);
+    return range.promise;
+  }
+
+  private async flush({ by, type, relations, ranges }: Pending<S, O>) {
+    try {
+      const batch = this.storage.findTuplesBatch;
+      if (!batch) throw new Error("Missing findTuplesBatch on reader");
+      const rows = await this.run(() =>
+        batch.call(this.storage, {
+          by,
+          type,
+          relations,
+          ids: [...ranges.keys()],
+        }),
+      );
+      const buckets = new Map<string, StoredTuple<S, O>[]>();
+      for (const row of rows) {
+        const id = row[by].id;
+        const bucket = buckets.get(id);
+        if (bucket) bucket.push(row);
+        else buckets.set(id, [row]);
+      }
+      for (const [id, range] of ranges) range.resolve(buckets.get(id) ?? []);
+    } catch (error) {
+      for (const range of ranges.values()) range.reject(error);
+    }
+  }
+
+  // A point check must never fetch a subject's entire grant history. Read
+  // object grants together (excluding e.g. child links when "parent" grants
+  // no actions), and constrain traversal edges by their relation. Adapters
+  // without the optional batch method retain the broad object read.
+  private range(f: Partial<InputTuple<S, O>>): Promise<CachedSet<S, O>> {
+    const all = this.sets.get("*");
+    if (all) return all;
+    if (f.relation) {
+      const relation = this.sets.get(`r:${f.relation}`);
+      if (relation) return relation;
+    }
+    const subjectKey = f.subject ? `s:${this.identity(f.subject)}` : "";
+    const subject = subjectKey && this.sets.get(subjectKey);
+    if (subject) return subject;
+    const value = f.object ?? f.subject;
+    const by = f.object ? "object" : "subject";
+    let key: string;
+    let query: Partial<InputTuple<S, O>>;
+    let relations: readonly string[] | undefined;
+    if (f.object) {
+      key = `o:${this.identity(f.object)}`;
+      const existing = this.sets.get(key);
+      if (existing) return existing;
+      query = { object: f.object };
+      if (f.relation && this.storage.findTuplesBatch && isBare(f.object)) {
+        if (this.grants?.lookup.has(f.relation)) {
+          key = `g:${key}`;
+          relations = this.grants.names;
+        } else {
+          key = `or:${key}\u0000${f.relation}`;
+          relations = [f.relation];
+        }
+      }
+    } else if (f.subject) {
+      key = f.relation ? `sr:${subjectKey}\u0000${f.relation}` : subjectKey;
+      query = f.relation
+        ? { subject: f.subject, relation: f.relation }
+        : { subject: f.subject };
+      if (f.relation) relations = [f.relation];
+    } else {
+      key = f.relation ? `r:${f.relation}` : "*";
+      query = f.relation ? { relation: f.relation } : {};
+    }
+    let entry = this.sets.get(key);
+    if (!entry) {
+      const rows =
+        value && this.storage.findTuplesBatch && isBare(value)
+          ? this.enqueue(by, value, relations)
+          : this.run(() => this.storage.findTuples(query));
+      entry = rows.then((rows) => this.index(rows));
+      this.sets.set(key, entry);
+    }
+    return entry;
+  }
+
+  /** Avoid copying and re-filtering the complete store just to prime it. */
+  async preload(): Promise<void> {
+    await this.range({});
   }
 
   async findTuples(
     filter: Partial<InputTuple<S, O>>,
   ): Promise<StoredTuple<S, O>[]> {
-    // Preload fast-path: once the whole store has been fetched (key "*", e.g.
-    // by a read scope's preload), serve every query from it — no narrower reads.
-    let entry = this.sets.get("*");
-    if (!entry) {
-      const { key, query } = this.plan(filter);
-      entry = this.sets.get(key);
-      if (!entry) {
-        entry = this.fetch(query);
-        this.sets.set(key, entry);
-      }
-    }
-    const { all, byRelation, bySubject, byObject } = await entry;
-    // Narrow to the most selective index present (subject > object > relation),
-    // mirroring plan()'s precedence and the adapter's own candidate router.
-    // For a per-subject/-object cache the routed bucket equals `all`'s relevant
-    // subset; for a preloaded "*" set it avoids scanning a whole relation bucket
-    // (a hot wildcard principal, a big team). matches() then applies the rest.
-    let pool: StoredTuple<S, O>[];
-    if (filter.subject) pool = bySubject.get(objKey(filter.subject)) ?? [];
-    else if (filter.object) pool = byObject.get(objKey(filter.object)) ?? [];
-    else if (filter.relation) pool = byRelation.get(filter.relation) ?? [];
-    else pool = all;
-    const base = pool.filter((t) => matches(t, filter));
-    const fromContext = this.contextual.filter((t) => matches(t, filter));
-    return fromContext.length ? [...base, ...fromContext] : base;
+    const base = this.select(await this.range(filter), filter);
+    if (!this.contextual) return base;
+    const extra = this.select(this.contextual, filter);
+    return extra.length ? base.concat(extra) : base;
   }
 
-  /** Fetch a covering set once and index it by relation, subject, and object. */
-  private async fetch(
-    query: Partial<InputTuple<S, O>>,
-  ): Promise<CachedSet<S, O>> {
-    const all = await this.storage.findTuples(query);
+  // Pick the smallest available bucket. On a preload, a prolific subject or
+  // public wildcard can be much larger than the requested object's entire ACL.
+  private select(set: CachedSet<S, O>, filter: Partial<InputTuple<S, O>>) {
+    let pool = set.all;
+    if (set.bySubject && filter.subject)
+      pool = set.bySubject.get(objKey(filter.subject)) ?? [];
+    if (set.byObject && filter.object) {
+      const bucket = set.byObject.get(objKey(filter.object)) ?? [];
+      if (bucket.length < pool.length) pool = bucket;
+    }
+    if (set.byRelation && filter.relation) {
+      const bucket = set.byRelation.get(filter.relation) ?? [];
+      if (bucket.length < pool.length) pool = bucket;
+    }
+    return pool.length ? pool.filter((t) => matches(t, filter)) : [];
+  }
+
+  private index(all: StoredTuple<S, O>[]): CachedSet<S, O> {
+    // Most ranges are empty or tiny. Avoid three Maps per key there.
+    if (all.length <= 8) return { all };
     const byRelation = new Map<string, StoredTuple<S, O>[]>();
     const bySubject = new Map<string, StoredTuple<S, O>[]>();
     const byObject = new Map<string, StoredTuple<S, O>[]>();

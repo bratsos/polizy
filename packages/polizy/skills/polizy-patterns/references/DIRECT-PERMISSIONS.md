@@ -22,6 +22,8 @@ const schema = defineSchema({
   },
   actionToRelations: {
     delete: ["owner"],
+    transfer: ["owner"],
+    share: ["owner"],
     edit: ["owner", "editor"],
     view: ["owner", "editor", "viewer"],
   },
@@ -53,17 +55,16 @@ const bob = { type: "user", id: "bob" };
 const charlie = { type: "user", id: "charlie" };
 const doc = { type: "document", id: "doc1" };
 
-// Alice is owner
-await authz.allow({ who: alice, toBe: "owner", onWhat: doc });
-
-// Bob is editor
-await authz.allow({ who: bob, toBe: "editor", onWhat: doc });
-
-// Charlie is viewer
-await authz.allow({ who: charlie, toBe: "viewer", onWhat: doc });
+await authz.allowMany([
+  { who: alice, toBe: "owner", onWhat: doc },
+  { who: bob, toBe: "editor", onWhat: doc },
+  { who: charlie, toBe: "viewer", onWhat: doc },
+]);
 ```
 
 ### Grant on Document Creation
+
+Use a transaction-bound adapter and the same transaction client for both writes.
 
 ```typescript
 async function createDocument(userId: string, content: string) {
@@ -155,23 +156,20 @@ await authz.checkOrThrow({ who: user, canThey: "edit", onWhat: doc });
 
 ### Using listAccessibleObjects
 
-More efficient for getting all permissions at once:
+Use this for discovery. Reuse the returned actions for each result. For one known document, use `check` or `checkMany` above. A listing limit bounds the response after traversal.
 
 ```typescript
-const result = await authz.listAccessibleObjects({
+const { accessible } = await authz.listAccessibleObjects({
   who: { type: "user", id: "alice" },
-  ofType: "document"
+  ofType: "document",
+  canThey: "view",
+  limit: 20,
 });
-
-// Find specific document's permissions
-const docPermissions = result.accessible.find(
-  a => a.object.id === "doc1"
-);
-
-if (docPermissions) {
-  const canEdit = docPermissions.actions.includes("edit");
-  const canDelete = docPermissions.actions.includes("delete");
-}
+const page = accessible.map(({ object, actions }) => ({
+  id: object.id,
+  canEdit: actions.includes("edit"),
+  canDelete: actions.includes("delete"),
+}));
 ```
 
 ## Common Scenarios
@@ -188,7 +186,7 @@ async function shareDocument(
   // Verify owner has permission to share
   const canShare = await authz.check({
     who: { type: "user", id: ownerId },
-    canThey: "share",  // Add this action to schema if needed
+    canThey: "share",
     onWhat: { type: "document", id: docId }
   });
 
@@ -205,7 +203,7 @@ async function shareDocument(
 }
 ```
 
-### Read-Your-Writes / Contextual Tuples (0.6.0)
+### Read-Your-Writes / Contextual Tuples
 
 For checking permissions against temporary relationship tuples that act as if stored (allowing you to verify access before persisting the tuples to your database), pass `contextualTuples` in `ReadOptions`. 
 
@@ -221,7 +219,7 @@ const canView = await authz.check({
       object: { type: "document", id: "doc1" },
       // Contextual tuples are raw InputTuples, so constraints ride under `condition`
       condition: {
-        validUntil: new Date("2026-12-31T23:59:59Z")
+        validUntil: new Date(Date.now() + 3600_000)
       }
     }
   ]
@@ -256,6 +254,8 @@ Revoke it the same way you revoke any grant:
 
 ### Transferring Ownership
 
+Use an `authz` bound to the application's transaction for the entire transfer. Serialize competing transfers and check the current owner in the authoritative document record. Enforce the single-owner invariant there. The tuple key alone allows several subjects to own a document. This example assumes unconditional ownership grants and a separate `transfer` action.
+
 ```typescript
 async function transferOwnership(
   currentOwnerId: string,
@@ -263,48 +263,28 @@ async function transferOwnership(
   newOwnerId: string
 ) {
   const doc = { type: "document", id: docId };
-
-  // Verify current owner
-  const isOwner = await authz.check({
-    who: { type: "user", id: currentOwnerId },
-    canThey: "delete",  // Only owners can delete = proxy for ownership
-    onWhat: doc
-  });
-
-  if (!isOwner) {
-    throw new Error("Only the owner can transfer ownership");
-  }
-
-  // Remove current owner
-  await authz.disallowAllMatching({
-    who: { type: "user", id: currentOwnerId },
-    was: "owner",
-    onWhat: doc
-  });
-
-  // Add new owner
+  const who = { type: "user", id: currentOwnerId };
+  await authz.checkOrThrow({ who, canThey: "transfer", onWhat: doc });
+  const removed = await authz.disallowAllMatching({ who, was: "owner", onWhat: doc });
+  if (removed !== 1) throw new Error("Expected one direct owner grant");
   await authz.allow({
     who: { type: "user", id: newOwnerId },
     toBe: "owner",
     onWhat: doc
   });
-
-  // Optionally keep old owner as editor
-  await authz.allow({
-    who: { type: "user", id: currentOwnerId },
-    toBe: "editor",
-    onWhat: doc
-  });
 }
 ```
 
-### Listing Who Has Access
+### Listing stored grants
+
+For effective access including groups and inheritance use `listSubjects`. This raw page can include expired grants or group subjects. The relation array matches any named role. Multiple distinct relations paginate in memory.
 
 ```typescript
 async function getDocumentAccessList(docId: string) {
   const tuples = await authz.listTuples({
-    object: { type: "document", id: docId }
-  });
+    object: { type: "document", id: docId },
+    relation: ["owner", "editor", "viewer"],
+  }, { limit: 50 });
 
   return tuples.map(tuple => ({
     user: tuple.subject,
@@ -346,9 +326,8 @@ const [canView, canEdit] = await authz.checkMany([
   { who, canThey: "edit", onWhat: doc },
 ]);
 
-// ✅ Or, for "everything this user can reach", one query
-const result = await authz.listAccessibleObjects({ who, ofType: "document" });
-const docActions = result.accessible.find(a => a.object.id === docId)?.actions ?? [];
+// Reuse the returned flags. Listing the whole graph for one document wastes work.
+if (canView && canEdit) showEditButton();
 ```
 
 ### Don't: Grant "admin" for everything

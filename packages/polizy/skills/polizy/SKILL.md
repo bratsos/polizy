@@ -1,6 +1,6 @@
 ---
 name: polizy
-description: Router for the polizy authorization library. Use when the user mentions authorization, permissions, access control, RBAC, ReBAC, Zanzibar, or asks "who can do what" questions. Routes to specialized skills. For upgrading polizy between versions, route through `migrations/README.md`.
+description: Router for the polizy authorization library. Use when the user mentions authorization, permissions, access control, RBAC, ReBAC, Zanzibar, or asks "who can do what" questions. Routes to specialized skills for setup, performance, batching, query counts, schema and debugging. Route upgrade requests to the dedicated upgrade skill.
 license: MIT
 metadata:
   author: bratsos
@@ -26,22 +26,12 @@ Activate this skill when:
 - User is implementing folder/file permission inheritance
 - User wants **end users to define their own roles at runtime** or a
   **permissions matrix** (click-to-toggle roles × permissions)
-- User wants to **upgrade polizy** to a newer version
 
-## Upgrading between versions
+## Efficient integration
 
-When the user wants to upgrade `polizy` in their project (e.g. "upgrade my
-project to the latest polizy version", "I just bumped polizy, walk me through the
-migration", "get me from 0.1 to the newest version"), route to
-[`migrations/README.md`](./migrations/README.md) — the upgrade router. It detects
-the installed and previous versions, finds the relevant migration guides, and
-applies them **in order, step by step** (e.g. `0.2→0.3→0.4→…`) up to the newest
-version available.
+Identify the storage adapter and the operations behind each request. For slow endpoints, N+1 queries, indexes or preload decisions, read the [performance playbook](../polizy-storage/references/PERFORMANCE.md) first. Measure statements and returned rows for a realistic page, including denials. Verify the decisions and the order of results.
 
-When upgrading to 0.8, read the [0.7 to 0.8 guide](./migrations/migrate-0.7-to-0.8.md)
-before deploying. Tenant types containing `:` or `/` need an ownership review.
-The guide first shipped in 0.8.1. For projects already on 0.8.0, check whether
-the review was completed.
+Use `checkMany` for a bounded page of known rows, `withReadScope` for mixed operations in one request and `allowMany` for batches of grants. Start a fresh scope after writes. Keep preload off until you have measured the cost of fetching **all** visible tuples. Graph listing limits bound the response after traversal. Use selective `listTuples` pages for raw audits.
 
 ## Quick Concepts
 
@@ -54,24 +44,25 @@ the review was completed.
 | **Action** | Intent: `view`, `edit`, `delete` — mapped to relations |
 | **Condition** | Optional time window (`validSince`/`validUntil`) and/or attribute predicates (ABAC) |
 
-## Capabilities (0.8.x)
+## Capabilities
 
 - **Checks & queries:** `check`, `checkMany` (batch), `checkOrThrow`, `explain`
   (why allowed/denied; accepts an optional 2nd arg, never throws `MaxDepthExceededError`, and includes `tuple: StoredTuple` on `direct`, `wildcard`, `group`, and `hierarchy` nodes),
   `listAccessibleObjects` (paginated), `listSubjects` (paginated via `limit`/`offset` after deterministic sort),
-  `someoneCan` (existence; short-circuits), `countSubjects` / `countAccessibleObjects` (always unpaginated),
-  `listTuples` (paginated). All public and `ReadScope` queries accept uniform `ReadOptions`
-  (`consistency`, `preload`, and `contextualTuples`). Note that `checkMany` shares contextual tuples batch-wide (per-request not supported),
-  and `withReadScope` operations accept no per-operation read options.
+  `someoneCan` (existence, can short-circuit), `countSubjects` / `countAccessibleObjects` (always unpaginated),
+  `listTuples` (raw filters and pagination only). Pass `consistency`, `preload` and `contextualTuples`
+  to `check`, `checkOrThrow` and resolved listings/counts/existence inline. Use the second argument
+  for `explain`, `checkMany` (batch-wide) and `withReadScope` (scope-wide).
 - **Prisma 6, 7 & 8 + transaction clients:** `PrismaAdapter` and `PrismaRoleCatalog`
   (`polizy/prisma-storage`) accept Prisma 6, Prisma 7 (`@prisma/adapter-pg`), and
   Prisma 8 (`@prisma/orm-postgres`) root clients as well as interactive transaction
   clients (`tx`).
-- **Types & contract test suite:** `ReadOnlyStorage` and `Relation` are exported as
-  types from `polizy`; validate custom adapters using `polizy/storage-tests`.
+- **Custom adapters.** Import `ReadOnlyStorage`, `Relation` and `TupleBatch` as types from
+  `polizy`. Implement `findTuplesBatch` for compatible ID lookups on live and
+  snapshot readers. Validate adapters using `polizy/storage-tests`.
 - **Writes (idempotent):** `allow`, `allowMany`, `disallowAllMatching`,
   `addMember`/`removeMember`, `setParent`/`removeParent`. Use `as` to pick a
-  relation when the schema declares more than one group/hierarchy relation.
+  relation when multiple group or hierarchy relations are available, or configure a default.
 - **Runtime custom roles:** `withRoleScaffold(schema, …)` merges a generic role
   scaffold into a schema (type-preserving) and `RoleRegistry` gives typed sugar —
   `defineRole`, `grantToRole`/`revokeFromRole`, `assignRole`/`unassignRole`,
@@ -81,12 +72,11 @@ the review was completed.
   Permission checks and matrix cells use the underlying grants.
 - **Conditions:** time-boxed grants + attribute predicates (`eq ne in nin gt gte
   lt lte`, dot-paths) evaluated against a per-check `context`.
-- **Wildcards:** `everyone("user")` grants to every subject of a type — and
-  (0.5.0) wildcard membership now **propagates through group recursion**, so
-  `assignRole(everyone("user"), role)` grants every subject of that type.
+- **Wildcards.** Wildcard membership propagates through nested groups.
+  `assignRole(everyone("user"), role)` assigns the role to every user.
 - **Field-level ids:** opt-in per object type via `fieldLevelObjects`.
 - **Config:** `defaultCheckDepth`, `maxDepthBehavior` (`"throw"` | `"deny"`),
-  `logger`, `fieldSeparator`, and (0.5.0) `defaultGroupRelation` /
+  `logger`, `fieldSeparator`, and `defaultGroupRelation` /
   `defaultHierarchyRelation` (which relation `addMember`/`setParent` use when the
   schema has more than one) plus `nonSubjectTypes` (object types kept out of
   `listSubjects` unless requested via `ofType`).
@@ -101,7 +91,7 @@ the review was completed.
 | End-user / runtime custom roles, permissions matrix (`RoleRegistry`) | `polizy-patterns` (schema setup via `withRoleScaffold` in `polizy-schema`) |
 | Storage adapters (InMemory, Prisma, custom), `polizy/storage-tests`, performance, production | `polizy-storage` |
 | Debug unexpected allow/deny, errors | `polizy-troubleshooting` |
-| **Upgrade polizy between versions** | [`migrations/README.md`](./migrations/README.md) |
+| Upgrade Polizy | [Upgrade router](./migrations/README.md) |
 
 ## Minimal Example
 
@@ -149,4 +139,3 @@ const canEdit = await authz.check({
 - [polizy-patterns](../polizy-patterns/SKILL.md) — Implementation patterns
 - [polizy-storage](../polizy-storage/SKILL.md) — Storage adapters
 - [polizy-troubleshooting](../polizy-troubleshooting/SKILL.md) — Debugging
-- [migrations/README.md](./migrations/README.md) — Version upgrade router

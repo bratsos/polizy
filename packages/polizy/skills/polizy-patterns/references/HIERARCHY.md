@@ -42,8 +42,8 @@ const authz = new AuthSystem({
 
 > **One hierarchy relation vs. many.** With a single `hierarchy` relation,
 > `setParent`/`removeParent` infer it. If you declare more than one (e.g.
-> `parent` and `folderParent`), every parent write/remove must pass
-> `as: "<relation>"` or it throws a `SchemaError`. See
+> `parent` and `folderParent`), configure `defaultHierarchyRelation` or pass
+> `as: "<relation>"` to disambiguate. See
 > [Multiple Hierarchy Relations](#multiple-hierarchy-relations).
 
 ## Basic Hierarchy Pattern
@@ -166,12 +166,16 @@ await authz.setParent({
 
 ### Changing Parent (Moving)
 
+Use a transaction-bound adapter for both operations. If each child should only have one parent, enforce that rule in the application data model. Serialize competing moves and check the number of removed links.
+
 ```typescript
 // Remove from current parent
-await authz.removeParent({
+const removed = await authz.removeParent({
   child: { type: "document", id: "doc1" },
   parent: { type: "folder", id: "folder1" }
 });
+
+if (removed !== 1) throw new Error("Parent changed");
 
 // Set new parent
 await authz.setParent({
@@ -194,29 +198,31 @@ await authz.removeParent({
 ### Listing Children
 
 ```typescript
-async function getChildren(parentType: string, parentId: string) {
+async function getChildren(parentType: string, parentId: string, offset = 0) {
   const tuples = await authz.listTuples({
     object: { type: parentType, id: parentId },
     relation: "parent"
-  });
+  }, { limit: 50, offset });
 
   return tuples.map(t => t.subject);  // Children are subjects in hierarchy tuples
 }
 
-// Get all items in folder
+// First page of stored links, including any expired or conditional links
 const children = await getChildren("folder", "folder1");
 ```
 
 ### Listing Parent
+
+Only select the first link if you enforce a single parent. For multiple parents, page through the stored links. Use `check` to evaluate access through all valid paths.
 
 ```typescript
 async function getParent(childType: string, childId: string) {
   const tuples = await authz.listTuples({
     subject: { type: childType, id: childId },
     relation: "parent"
-  });
+  }, { limit: 1 });
 
-  return tuples[0]?.object;  // First parent (usually only one)
+  return tuples[0]?.object;
 }
 
 // Get document's parent folder
@@ -326,8 +332,8 @@ async function shareFolder(folderId: string, userId: string, role: string) {
 
 ## Multiple Hierarchy Relations
 
-0.3.0 supports more than one hierarchy relation. When a schema declares more than
-one, pass `as` to disambiguate `setParent`/`removeParent`:
+When a schema declares several hierarchy relations, pass `as` to `setParent`
+and `removeParent` or configure `defaultHierarchyRelation`.
 
 ```typescript
 const schema = defineSchema({
@@ -343,7 +349,7 @@ const schema = defineSchema({
 await authz.setParent({
   child: { type: "document", id: "doc1" },
   parent: { type: "folder", id: "folder1" },
-  as: "folderParent"   // required when >1 hierarchy relation exists
+  as: "folderParent"   // disambiguate when no default is set
 });
 
 await authz.removeParent({
@@ -353,8 +359,7 @@ await authz.removeParent({
 });
 ```
 
-`removeParent` is precise in 0.3.0 — it deletes exactly that child→parent link
-and nothing else (e.g. it won't drop the parent's own parent link).
+`removeParent` deletes the specified child-to-parent link. The parent’s own parent link stays intact.
 
 ## Field Access Through Hierarchy
 

@@ -11,8 +11,10 @@ model PolizyTuple {
   condition   Jsonb?
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
+  // The unique key already serves subject and subject + relation reads.
   @@index([objectType, objectId, relation])
+  // Wildcard group and field hierarchy traversal, plus relation pages.
+  @@index([relation, id])
 }
 
 model PolizyRole {
@@ -22,6 +24,6 @@ model PolizyRole {
   label   String?
   actions Jsonb
 
+  // Also serves list(tenant) ordered by key.
   @@unique([tenant, key])
-  @@index([tenant])
 }

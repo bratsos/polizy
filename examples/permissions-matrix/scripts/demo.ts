@@ -65,8 +65,17 @@ async function main() {
     ["dave", "edit_bookings"],
     ["alice", "view_bookings", "bk-101"], // per-booking via hierarchy
   ];
-  for (const [user, action, booking] of checks) {
-    const ok = await store.check("acme", user, action, booking);
+  const decisions = await store.authz.checkMany(
+    checks.map(([id, canThey, booking]) => ({
+      who: { type: "user", id },
+      canThey,
+      onWhat: booking
+        ? { type: "booking", id: booking }
+        : { type: "workspace", id: "acme" },
+    })),
+  );
+  for (const [i, [user, action, booking]] of checks.entries()) {
+    const ok = decisions[i];
     const target = booking ? `booking ${booking}` : "workspace";
     console.log(
       `  ${user} can ${action} on ${target}? ${ok ? "ALLOW" : "deny"}`,

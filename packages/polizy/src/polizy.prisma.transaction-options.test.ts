@@ -82,3 +82,45 @@ describe("PrismaAdapter transactionOptions unit tests", () => {
     assert.strictEqual(recordedOptions, undefined);
   });
 });
+
+it("matches RETURNING by key and recovers a conflict revoked before the follow-up read", async () => {
+  const tuples = ["u0", "u1", "u2", "u3"].map((id) => ({
+    subject: { type: "user", id },
+    relation: "viewer",
+    object: { type: "doc", id: "d" },
+  }));
+  const calls: string[] = [];
+  const adapter = PrismaAdapter({
+    _activeProvider: "postgresql",
+    [Symbol.for("prisma.client.transaction.id")]: "test",
+    polizyTuple: {
+      async createManyAndReturn({ data, skipDuplicates }: any) {
+        calls.push("insert");
+        assert.equal(skipDuplicates, true);
+        return [
+          { ...data[3], id: "last" },
+          { ...data[0], id: "first" },
+        ];
+      },
+      async findMany({ where }: any) {
+        calls.push("resolve");
+        assert.deepEqual(
+          where.OR.map((key: any) => key.subjectId),
+          ["u1", "u2"],
+        );
+        return [{ ...where.OR[0], id: "existing" }];
+      },
+      async upsert({ create }: any) {
+        calls.push("upsert");
+        assert.equal(create.subjectId, "u2");
+        return { ...create, id: "recreated" };
+      },
+    },
+  } as any);
+  const saved = await adapter.write(tuples);
+  assert.deepEqual(
+    saved.map((row) => row.id),
+    ["first", "existing", "recreated", "last"],
+  );
+  assert.deepEqual(calls, ["insert", "resolve", "upsert"]);
+});

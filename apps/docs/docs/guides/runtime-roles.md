@@ -18,20 +18,9 @@ permissions, like this:
 > | Issue refunds   |   ✓   |  —  |    ✓    |   —   |    —    |
 > | Manage settings |   ✓   |  —  |    —    |   —   |    —    |
 
-polizy supports this with **no schema change and no redeploy**. Roles become pure
-data (the canonical Zanzibar "roles as data" pattern), resolved by the existing
-group + hierarchy traversal — and the permission vocabulary stays compile-time
-type-safe.
+Treat each role as a named set of permissions. The schema defines the available actions, which form the rows of the matrix. Each column is a role that a workspace can create or edit at runtime.
 
-:::tip[The key distinction]
-
-Adding a **role** (a bundle of *existing* permissions) is pure data. Adding a new
-**permission verb** with new semantics is a schema change — in polizy and in every
-ReBAC system. This guide covers runtime *roles* built from your known action
-vocabulary, which is the common case (and exactly what a permissions matrix needs:
-new columns, fixed rows).
-
-:::
+The registry stores role assignments and capabilities as tuples. You can define a role from any combination of grantable actions. Defining an action with its own semantics belongs in the schema.
 
 ## 1. Add the role scaffold
 
@@ -70,7 +59,7 @@ export const schema = withRoleScaffold(base, {
 });
 ```
 
-This adds, once:
+The scaffold supplies these definitions.
 
 - a `role` object type,
 - a reserved `assignee` **group** relation (`user --assignee--> role`), and
@@ -78,7 +67,7 @@ This adds, once:
   (`role --cap_<action>--> resource`), appended to that action's
   `actionToRelations`.
 
-A custom role then resolves on the **unchanged engine**:
+For a booking, the resolver follows the path
 `user --assignee--> role --cap_<action>--> workspace`, with hierarchy propagation
 carrying a workspace-scoped capability down to its bookings.
 
@@ -92,26 +81,23 @@ import { AuthSystem, InMemoryStorageAdapter } from "polizy";
 const authz = new AuthSystem({
   storage: new InMemoryStorageAdapter(),
   schema,
-  // The scaffold adds a second group relation (`assignee`). Set the app's own
-  // group relation as the default so existing addMember() calls keep working.
+  // Use "member" for team memberships. The registry uses "assignee" for roles.
   defaultGroupRelation: "member",
 });
 ```
 
 :::note[Why `defaultGroupRelation`?]
 
-When a schema has more than one `group` relation, `addMember`/`removeMember`
-normally require an explicit `as`. The scaffold's `assignee` relation is excluded
-from inference automatically, so a single pre-existing group relation still
-infers — but setting `defaultGroupRelation` makes it explicit and future-proof.
+The `addMember` and `removeMember` helpers use an explicit `as` first, then
+`defaultGroupRelation`. Otherwise they infer the sole eligible group relation.
+The role scaffold excludes its `assignee` relation from inference.
 
 :::
 
 ## 3. Define and assign roles with `RoleRegistry`
 
-`RoleRegistry` is ergonomic, typed sugar over the existing write APIs. The set of
-actions a role may grant stays the compile-time-checked `GrantableAction` union;
-only the role **name** is a runtime string.
+A `RoleRegistry` accepts role names at runtime. TypeScript checks each role's
+actions against the `GrantableAction` union.
 
 ```ts
 import { RoleRegistry, InMemoryRoleCatalog } from "polizy";
@@ -120,7 +106,7 @@ const roles = new RoleRegistry(authz, schema, {
   catalog: new InMemoryRoleCatalog(),
 });
 
-// Create a role at runtime — pure tuples, no schema change.
+// Create a role for one workspace.
 const billing = await roles.defineRole({
   tenant: { type: "workspace", id: "acme" },
   name: "billing_manager",
@@ -141,7 +127,7 @@ await roles.grantToRole(billing, "edit_bookings");   // tick the cell
 await roles.revokeFromRole(billing, "edit_bookings"); // untick it
 ```
 
-`permissionMatrix(tenant)` reads the tenant's capability tuples once. With a catalog, it also looks up roles and labels. A role with access only to a specific booking has an empty column in the workspace matrix.
+`permissionMatrix(tenant)` reads the tenant's capability tuples once. Reuse the result for every cell. A batch-capable adapter can filter capability relations in storage, avoiding unrelated child links. With a catalog, it also looks up roles and labels. A role with access only to a specific booking has an empty column in the workspace matrix.
 
 ```ts
 const matrix = await roles.permissionMatrix({ type: "workspace", id: "acme" });
@@ -156,7 +142,7 @@ memberships), `listRoles`, `listRoleMembers`, and `roleRef(tenant, name)`.
 
 ## 5. Check permissions
 
-Checking is the ordinary `check()` — there is **no new verb**:
+Use `authz.check` for role-based access.
 
 ```ts
 await authz.check({
@@ -179,9 +165,7 @@ check directly against the workspace object.
   actions*.
 - The role **identity** is a branded `RoleRef`, so a role can't be confused with an
   ordinary resource.
-- Only the runtime-born role **name** is a string; a typo'd name fails closed (the
-  role simply has no capabilities), and `assignRole` throws for an unknown role when
-  a catalog is configured.
+- With a catalog, `assignRole` throws for an unknown role name.
 
 ## Multi-tenancy
 
@@ -189,13 +173,9 @@ Role ids are tenant-namespaced (`workspace:acme/billing_manager` vs
 `workspace:globex/billing_manager`), so two workspaces can define identically-named
 roles with completely different permissions, on one shared `AuthSystem`.
 
-:::important[Tenant ID Restrictions]
+Use `roles.roleRef(tenant, name)` to construct role references. The role name must be non-empty. Both the role name and the tenant ID must exclude `/`, the separator between the tenant key and role name.
 
-The tenant ID (`id`) must not contain the forward slash (`/`) character. To prevent cross-tenant permission matrix contamination via prefix parsing, `defineRole` and `roleRef` will throw a `SchemaError` if the tenant ID contains a `/`.
-
-:::
-
-Tenant types containing `:` or `/` use a URI-encoded JSON pair for the tenant key. Other types retain the `type:id` format. Use `roleRef` to construct references. Before upgrading a deployment with those type names, audit the old catalog keys, assignments and capabilities. Rebuild affected roles from trusted tenant records. An ambiguous old key cannot establish ownership.
+Tenant types containing `:` or `/` use a URI-encoded JSON pair for the tenant key. Other tenant types use the `type:id` format.
 
 ## Wildcard roles
 
@@ -209,7 +189,7 @@ await roles.assignRole(everyone("user"), guideRole); // everyone is a Guide
 
 ## Concurrent membership changes
 
-Registries sharing a catalog instance serialize `assignRole` and `deleteRole` for the same role. Deletion waits for an earlier assignment, and a later assignment sees the missing catalog entry. For separate catalog instances, independent transactions or other processes, coordinate these operations in your database with a shared lock or serializable transaction and retry conflicts.
+Registries sharing a catalog instance serialize `assignRole` and `deleteRole` for the same role. Deletion waits for an assignment in progress. Assigning a deleted role fails the catalog check. For separate catalog instances, independent transactions or other processes, coordinate these operations in your database with a shared lock or serializable transaction and retry conflicts.
 
 ## Persisting the catalog
 
@@ -235,7 +215,6 @@ model PolizyRole {
   actions Json
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 

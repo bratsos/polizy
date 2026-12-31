@@ -88,6 +88,9 @@ importers:
       '@react-router/node':
         specifier: ^7.4.1
         version: 7.4.1(react-router@7.4.1(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(typescript@5.8.2)
+      example-pglite-storage:
+        specifier: workspace:*
+        version: link:../pglite-storage
       isbot:
         specifier: ^5.1.25
         version: 5.1.40
@@ -143,6 +146,9 @@ importers:
       '@electric-sql/pglite':
         specifier: ^0.4.6
         version: 0.4.6
+      example-pglite-storage:
+        specifier: workspace:*
+        version: link:../pglite-storage
       polizy:
         specifier: workspace:*
         version: link:../../packages/polizy
@@ -178,11 +184,23 @@ importers:
         specifier: ^4.34.0
         version: 4.95.0
 
+  examples/pglite-storage:
+    dependencies:
+      '@electric-sql/pglite':
+        specifier: ^0.4.6
+        version: 0.4.6
+      polizy:
+        specifier: workspace:*
+        version: link:../../packages/polizy
+
   examples/scale-benchmark:
     dependencies:
       '@electric-sql/pglite':
         specifier: ^0.4.6
         version: 0.4.6
+      example-pglite-storage:
+        specifier: workspace:*
+        version: link:../pglite-storage
       polizy:
         specifier: workspace:*
         version: link:../../packages/polizy

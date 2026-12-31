@@ -2,103 +2,40 @@
 
 ## Field-Level Permissions
 
-Polizy supports field-level permissions using a separator character (default: `#`).
-
-### How It Works
-
-When you check access to an object with a field separator, Polizy checks:
-1. The specific field: `document:doc1#salary`
-2. Falls back to the base object: `document:doc1`
+Opt in by declaring `fieldLevelObjects: ["employee"]` on `defineSchema`. The default separator is `#`. A base grant on `emp1` grants the same action on **every** field, including `emp1#salary`. A grant on `emp1#name` alone grants neither the base nor its siblings. This applies to inherited access too.
 
 ```typescript
-// Grant general access to the employee record
-await authz.allow({
-  who: alice,
-  toBe: "viewer",
-  onWhat: { type: "employee", id: "emp1" }
+const schema = defineSchema({
+  objectTypes: ["employee"],
+  fieldLevelObjects: ["employee"],
+  relations: { viewer: { type: "direct" } },
+  actionToRelations: { view: ["viewer"] },
 });
+const authz = new AuthSystem({ schema, storage });
 
-// Grant access to the salary field specifically
-await authz.allow({
-  who: hrManager,
-  toBe: "viewer",
-  onWhat: { type: "employee", id: "emp1#salary" }
-});
+await authz.allowMany([
+  { who: alice, toBe: "viewer", onWhat: { type: "employee", id: "emp1#name" } },
+  { who: hrManager, toBe: "viewer", onWhat: { type: "employee", id: "emp1" } },
+]);
 ```
 
-### Checking Field Access
+For a response with field-level access, check an allowlist of fields in one batch. Project only the authorized fields at the database or serialization boundary. Never trust a client-supplied field list.
 
 ```typescript
-// Alice can view the general record
-await authz.check({
+const fields = ["name", "title", "salary"] as const;
+const visible = await authz.checkMany(fields.map(field => ({
   who: alice,
-  canThey: "view",
-  onWhat: { type: "employee", id: "emp1" }
-}); // => true
-
-// Alice CANNOT view the salary field (no specific permission)
-await authz.check({
-  who: alice,
-  canThey: "view",
-  onWhat: { type: "employee", id: "emp1#salary" }
-}); // => false (only checks emp1#salary, not emp1)
-
-// HR Manager can view the salary field
-await authz.check({
-  who: hrManager,
-  canThey: "view",
-  onWhat: { type: "employee", id: "emp1#salary" }
-}); // => true
-```
-
-### Implementing in Your Application
-
-Polizy checks field permissions, but your application must:
-1. Know which fields are sensitive
-2. Make the right authorization check
-3. Filter response data
-
-```typescript
-// In your API handler
-async function getEmployee(userId: string, employeeId: string) {
-  const user = { type: "user", id: userId };
-  const employee = { type: "employee", id: employeeId };
-
-  // Check base access
-  const canView = await authz.check({
-    who: user,
-    canThey: "view",
-    onWhat: employee
-  });
-
-  if (!canView) {
-    throw new ForbiddenError("Cannot view this employee");
-  }
-
-  // Get the data
-  const data = await db.getEmployee(employeeId);
-
-  // Check sensitive field access
-  const sensitiveFields = ["salary", "ssn", "bankAccount"];
-  for (const field of sensitiveFields) {
-    const canViewField = await authz.check({
-      who: user,
-      canThey: "view",
-      onWhat: { type: "employee", id: `${employeeId}#${field}` }
-    });
-
-    if (!canViewField) {
-      delete data[field];  // Redact if no access
-    }
-  }
-
-  return data;
-}
+  canThey: "view" as const,
+  onWhat: { type: "employee" as const, id: `emp1#${field}` },
+})));
+const columns = fields.filter((_, i) => visible[i]);
+if (!columns.length) throw new Error("Forbidden");
+// Fetch only these columns on the selected tenant's employee record.
 ```
 
 ### Custom Field Separator
 
-If your IDs contain `#`, use a different separator:
+For a schema that enables fields on `doc`, choose a separator absent from literal IDs.
 
 ```typescript
 const authz = new AuthSystem({
@@ -138,164 +75,43 @@ await authz.check({
 
 ## Configurable Logging
 
-Redirect authorization warnings to your logging system:
+Pass a logger with `warn` and `error` methods. The default logger is silent. Avoid recording sensitive tuple payloads.
 
 ```typescript
-import { AuthSystem, Logger } from "polizy";
-import winston from "winston";
-
-const winstonLogger = winston.createLogger({
-  level: "warn",
-  transports: [new winston.transports.Console()]
-});
-
-const polizyLogger: Logger = {
-  warn: (message) => winstonLogger.warn(message)
-};
-
-const authz = new AuthSystem({
-  storage,
-  schema,
-  logger: polizyLogger
-});
-```
-
-### Capturing Warnings for Monitoring
-
-```typescript
-const warnings: string[] = [];
-
 const authz = new AuthSystem({
   storage,
   schema,
   logger: {
-    warn: (msg) => {
-      warnings.push(msg);
-      console.warn(msg);  // Still log to console
-    }
-  }
-});
-
-// Later: send warnings to monitoring
-setInterval(() => {
-  if (warnings.length > 0) {
-    sendToMonitoring(warnings.splice(0));
-  }
-}, 60000);
-```
-
-## Error Handling with throwOnMaxDepth
-
-By default, when the depth limit is exceeded, Polizy returns `false`. Enable throwing for better debugging:
-
-```typescript
-const authz = new AuthSystem({
-  storage,
-  schema,
-  defaultCheckDepth: 10,
-  throwOnMaxDepth: true  // Throw instead of returning false
-});
-
-try {
-  await authz.check({ who: user, canThey: "view", onWhat: doc });
-} catch (error) {
-  if (error instanceof MaxDepthExceededError) {
-    console.error("Permission check too deep:", {
-      subject: error.subject,
-      action: error.action,
-      object: error.object,
-      depth: error.depth
-    });
-    // Investigate: circular groups? Too deep nesting?
-  }
-}
-```
-
-**When to use:**
-- Development: Always enable to catch design issues
-- Production: Consider enabling with proper error handling
-- Testing: Enable to fail fast on configuration problems
-
-## Performance Optimization
-
-### 1. Minimize Group Nesting
-
-Each group level adds database queries:
-
-```
-User in 2 groups: 2-3 queries
-User in 2 groups, each in 2 more: 6-7 queries
-User in 2 groups, each in 2 more, each in 2 more: 14-15 queries
-```
-
-**Recommendation:** Keep nesting to 2-3 levels maximum.
-
-### 2. Use Hierarchies Instead of Many Direct Permissions
-
-Instead of granting access to 100 files individually:
-
-```typescript
-// Bad: 100 tuples
-for (const file of files) {
-  await authz.allow({ who: user, toBe: "viewer", onWhat: file });
-}
-```
-
-Use a folder hierarchy:
-
-```typescript
-// Good: 1 tuple + hierarchy setup
-await authz.allow({ who: user, toBe: "viewer", onWhat: folder });
-```
-
-### 3. Share reads within a request
-
-Use `withReadScope` to share tuple reads while rendering one response. Open a fresh scope after writes. Each check can supply its own context.
-
-```typescript
-const permissions = await authz.withReadScope(async (scope) => {
-  const who = { type: "user", id: "alice" } as const;
-  const onWhat = { type: "document", id: "doc1" } as const;
-  const view = await scope.check({ who, canThey: "view", onWhat });
-  const edit = await scope.check({ who, canThey: "edit", onWhat });
-  return { view, edit };
+    warn: message => metrics.warn(message),
+    error: message => metrics.error(message),
+  },
 });
 ```
 
-A cached decision can outlive a revocation or a grant's time window. Group and parent changes can affect many subjects and objects. A fixed TTL or clearing only the edited tuple's key can leave stale grants in an application cache.
+## Depth limits
 
-### 4. Batch Permission Grants
+`defaultCheckDepth` defaults to 20. `maxDepthBehavior: "throw"` raises `MaxDepthExceededError` when a check exceeds that depth. `"deny"` denies the over-budget path. Investigate legitimate deep paths before changing the limit. `explain` skips over-budget paths without throwing.
 
-Use `writeTuple` for bulk operations:
+## Performance
 
-```typescript
-// For many permissions at once
-const tuples = users.map(user => ({
-  subject: user,
-  relation: "viewer",
-  object: document
-}));
-
-// Write in parallel (if your storage supports it)
-await Promise.all(tuples.map(t => authz.writeTuple(t)));
-```
-
-### 5. Use listAccessibleObjects Wisely
-
-`listAccessibleObjects` is powerful but can be expensive:
+For multiple actions on one object, pass a batch to `checkMany`. To share reads across different operations for one response, call the methods on the supplied scope.
 
 ```typescript
-// This queries ALL tuples and checks each potential object
-const result = await authz.listAccessibleObjects({
-  who: user,
-  ofType: "document"
+const permissions = await authz.withReadScope(async scope => {
+  const [view, edit] = await scope.checkMany([
+    { who: user, canThey: "view", onWhat: doc },
+    { who: user, canThey: "edit", onWhat: doc },
+  ]);
+  const shared = await scope.someoneCan({ canThey: "view", onWhat: doc, ofType: "user" });
+  return { view, edit, shared };
 });
 ```
 
-**For better performance:**
-- Add action filter to reduce checks: `canThey: "edit"`
-- Set `maxDepth` to limit recursion depth
-- Consider pagination in your application layer
+- Reuse the client pool, but never share a scope across requests. Start a fresh one after a write. A cached decision can outlive a membership, revocation or time window.
+- Express reusable audiences through groups. Model true inheritance with a grant on the parent and links from its children. Keep independent grants independent and issue them together with `allowMany`.
+- Start with on-demand reads. Preload fetches every visible tuple. Compare rows, pool waits and heap use before choosing it.
+- Use `listAccessibleObjects` to discover objects and their actions. A page limits the returned rows after traversal. The listing's `maxDepth` bounds group expansion only. Reducing depth can change the results.
+- See the [performance playbook](../../skills/polizy-storage/references/PERFORMANCE.md) for index design and concrete query examples.
 
 ## Time-Based Access Patterns
 
@@ -304,13 +120,13 @@ const result = await authz.listAccessibleObjects({
 Grant access that starts in the future:
 
 ```typescript
-// New hire starts Monday
+// Access starts in 24 hours.
 await authz.allow({
   who: newHire,
   toBe: "viewer",
   onWhat: internalDocs,
   when: {
-    validSince: new Date("2024-02-05T09:00:00Z")
+    validSince: new Date(Date.now() + 86_400_000)
   }
 });
 ```
@@ -320,13 +136,13 @@ await authz.allow({
 Access that automatically expires:
 
 ```typescript
-// Contractor for Q1
+// Contractor access expires in 30 days.
 await authz.allow({
   who: contractor,
   toBe: "editor",
   onWhat: project,
   when: {
-    validUntil: new Date("2024-03-31T23:59:59Z")
+    validUntil: new Date(Date.now() + 30 * 86_400_000)
   }
 });
 ```
@@ -336,50 +152,28 @@ await authz.allow({
 Access only during specific periods:
 
 ```typescript
-// Access only during January
+// One hour of access starting in 24 hours.
+const startsAt = Date.now() + 86_400_000;
 await authz.allow({
   who: auditor,
   toBe: "viewer",
   onWhat: financialRecords,
   when: {
-    validSince: new Date("2024-01-01T00:00:00Z"),
-    validUntil: new Date("2024-01-31T23:59:59Z")
+    validSince: new Date(startsAt),
+    validUntil: new Date(startsAt + 3_600_000)
   }
 });
 ```
 
 ### Important: Conditions Are Not Automatically Cleaned Up
 
-Expired tuples remain in storage. You should:
-
-1. Periodically clean up expired tuples
-2. Or: Let them accumulate (they're ignored in checks)
-
-```typescript
-// Cleanup job (run periodically)
-async function cleanupExpiredTuples() {
-  const allTuples = await authz.listTuples({});
-  const now = new Date();
-
-  for (const tuple of allTuples) {
-    if (tuple.condition?.validUntil && tuple.condition.validUntil < now) {
-      await authz.disallowAllMatching({
-        who: tuple.subject,
-        was: tuple.relation,
-        onWhat: tuple.object
-      });
-    }
-  }
-}
-```
+Expired tuples remain in storage but stop granting access at `validUntil`. For frequent sweeps use a storage-specific, bounded cleanup that rechecks expiry on deletion. Deleting stale triples can revoke renewed grants. Offsets can skip rows when the same loop deletes entries. See the [expiry guide](../../skills/polizy-patterns/references/TIME-LIMITED.md#expired-permission-cleanup).
 
 ## Multi-Instance Considerations
 
-When running multiple application instances:
+### With Prisma Adapter
 
-### With Prisma Adapter (Recommended)
-
-All instances share the same database - authorization is consistent.
+All instances can share persistent data. Visibility depends on transaction isolation and replica lag. For one PostgreSQL snapshot configure `snapshotIsolationLevel: "RepeatableRead"` on a root client and use `consistency: "strong"`. Pass `PrismaAdapter(tx)` to share a caller's uncommitted writes or transaction-local tenant context.
 
 ### With In-Memory Adapter
 

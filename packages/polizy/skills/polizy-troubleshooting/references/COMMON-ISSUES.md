@@ -1,6 +1,6 @@
 # Common Issues and Solutions
 
-Detailed solutions for frequently encountered problems (polizy 0.3.0).
+Detailed solutions for frequently encountered problems.
 
 > **Fastest first step for any unexpected allow/deny:** call `explain()`. It
 > returns `{ allowed, via }` where `via` is the exact granting path (or `null`).
@@ -134,9 +134,9 @@ relations: {
 if the group's *granted relation* is in `actionToRelations[action]`. Confirm the
 relation you granted the group (e.g. `editor`) covers the action you're checking.
 
-**Multiple group relations, `as` omitted on write:** if the schema has more than
-one group relation, `addMember` throws `SchemaError: Schema declares multiple
-'group' relations (...); specify which via 'as'.` Pass `as`:
+**Ambiguous group relation.** If several group relations are eligible,
+configure `defaultGroupRelation` or pass `as` to `addMember`.
+
 ```typescript
 await authz.addMember({ member: alice, group: team, as: "member" });
 ```
@@ -230,7 +230,7 @@ hierarchyPropagation: {
 
 ### Symptom
 
-A deep group or hierarchy chain **throws** (this is the 0.3.0 default):
+By default a group or hierarchy chain beyond the depth limit throws `MaxDepthExceededError`.
 
 ```typescript
 await authz.check({ ... });
@@ -238,8 +238,7 @@ await authz.check({ ... });
 //   "Authorization check exceeded maximum depth (20)."
 ```
 
-In 0.2.x and earlier this was a silent `false` at depth 10. In 0.3.0 `defaultCheckDepth` is
-**20** and `maxDepthBehavior` defaults to **`"throw"`**.
+`defaultCheckDepth` is **20** and `maxDepthBehavior` defaults to **`"throw"`**.
 
 ### Diagnosis
 
@@ -275,22 +274,19 @@ the limit.
 const authz = new AuthSystem({ storage, schema, defaultCheckDepth: 40 });
 ```
 
-**Restore the old silent-deny behavior:**
+**Deny paths beyond the limit**
+
 ```typescript
 const authz = new AuthSystem({ storage, schema, maxDepthBehavior: "deny" });
 // returns false instead of throwing; pass a logger to see the warning
 ```
 
-### `explain()` behavior past the depth cap (0.6.0)
+### `explain()` behavior past the depth cap
 
-Unlike `check()`, `explain()` **never** throws `MaxDepthExceededError`. Past the depth cap, it returns `{ allowed: false, via: null }` even when `maxDepthBehavior` is set to `"throw"`.
-
-**Grant direct permissions for hot paths:**
-```typescript
-// If alice frequently accesses doc through a deep chain,
-// a direct grant short-circuits the traversal (Step 3) and avoids the depth cost.
-await authz.allow({ who: alice, toBe: "viewer", onWhat: doc });
-```
+`explain()` skips paths beyond the depth cap even when `maxDepthBehavior` is
+`"throw"`. If no valid path remains, it returns `{ allowed: false, via: null }`.
+Keep paths short where possible. Copying inherited grants to users can leave
+access in place after a group or parent link is revoked.
 
 ---
 
@@ -330,9 +326,9 @@ await authz.check({ who: alice, canThey: "edit",
   onWhat: { type: "document", id: "doc1#salary" } }); // false??
 ```
 
-### Most Common Cause (0.3.0): the type isn't field-enabled
+### The type isn't field-enabled
 
-**Field ids are opt-in in 0.3.0.** A `#` in an id only splits into `base#field`
+**Field ids are opt-in.** A `#` in an id only splits into `base#field`
 when the object **type** is listed in the schema's `fieldLevelObjects`. If it
 isn't, `doc1#salary` is treated as one opaque id with no base fallback — so a
 grant on `doc1` never reaches it.
@@ -347,9 +343,7 @@ const schema = defineSchema({
 });
 ```
 
-> In 0.2.x and earlier *any* id containing `#` inherited from its prefix — a privilege-bleed
-> risk for ids that naturally contain `#`. 0.3.0 makes it opt-in and safe by
-> default. If you relied on `#` inheritance, add the type to `fieldLevelObjects`.
+> Keep types whose IDs naturally contain `#` out of `fieldLevelObjects` to avoid unintended inheritance.
 
 ### Other Causes
 
@@ -371,58 +365,40 @@ const schema = defineSchema({
 ### Note: base → field, not field → base
 
 Inheritance flows **down**: a grant on the base authorizes its fields (via
-direct, group, **and** hierarchy paths in 0.3.0). A grant on a *specific field*
+direct, group, **and** hierarchy paths). A grant on a *specific field*
 stays scoped to that field and does **not** grant the base or sibling fields.
 
 ---
 
 ## Issue 7: Prisma Adapter Errors
 
-### Wrong import / `new PrismaStorageAdapter(...)` fails
+### Adapter import
 
-In 0.3.0 the adapter lives on a subpath and is a **factory function** (no `new`):
+Call the factory with your shared Prisma client.
 
 ```typescript
-// ❌ never existed as 0.2.x and earlier docs implied
-import { PrismaStorageAdapter } from "polizy";
-const storage = new PrismaStorageAdapter(prisma);
+import { PrismaAdapter } from "polizy/prisma-storage";
+import { prisma } from "./prisma";
 
-// ✅ 0.3.0
-import { PrismaStorageAdapter } from "polizy/prisma-storage";
-const storage = PrismaStorageAdapter(prisma); // call it, no `new`
+const storage = PrismaAdapter(prisma);
 ```
 
-### Migration fails on the `@@unique` constraint
+### Missing model or unique constraint
 
-0.3.0 **requires** `@@unique([subjectType, subjectId, relation, objectType,
-objectId])` on `PolizyTuple` (it powers idempotent upserts). If 0.2.x and earlier left
-duplicate rows, the migration fails until you dedupe them first. See the
-migration guide for the dedupe SQL.
-
-### "Table doesn't exist"
-
-```bash
-npx prisma migrate deploy
-# or
-npx prisma db push
-```
-
-### "Cannot find module '@prisma/client'"
-
-```bash
-npm install @prisma/client
-npx prisma generate
-```
+Confirm the client and database use the same schema. `PolizyTuple` needs a
+compound unique key on `(subjectType, subjectId, relation, objectType, objectId)`
+for idempotent writes. Check the generated client import, target database
+and indexes against the [Prisma setup guide](../../polizy-storage/references/PRISMA-ADAPTER.md).
 
 ### Re-granting just updates the condition (this is correct)
 
-`allow`/`addMember`/`setParent` are **idempotent** on `(subject, relation,
-object)` — re-running updates the condition in place instead of duplicating. You
-don't need to delete first to change a condition:
+`allow`, `addMember` and `setParent` are idempotent on `(subject, relation,
+object)`. A supplied condition replaces the whole stored condition. Omitting
+it preserves the grant's restrictions.
 
 ```typescript
 await authz.allow({ who: alice, toBe: "editor", onWhat: doc,
-  when: { validUntil: newDate } }); // overwrites the prior condition on this triple
+  when: { validUntil: newDate } }); // overwrites the stored condition on this triple
 ```
 
 Consequence: a temporary and a standing grant that differ **only** by condition
@@ -430,73 +406,23 @@ can't coexist on the same triple — use distinct relations (see Issue 12).
 
 ---
 
-## Issue 7b: Time-Based Grants Throw / Never Expire on Prisma
+## Issue 7b: Time-Based Grants on Prisma
 
-### Symptom (0.2.x and earlier)
-
-A grant with `validSince`/`validUntil` stored via the Prisma adapter made
-`check()` **throw**, or the window never applied.
-
-### Cause
-
-0.2.x and earlier stored the condition `Date` in the JSON column and read it back as a
-**string**, breaking comparison.
-
-### Fix
-
-**Upgrade to 0.3.0 and re-check.** Dates are now revived on read (`toMillis`
-accepts `Date`, ISO strings, and numbers), and `isConditionValid` is fail-closed
-(an unparseable date denies rather than throws). No code change needed beyond
-being on 0.3.0.
+Check the stored condition and the server clock. The Prisma adapter revives
+dates on read. The lower bound `validSince` is inclusive and `validUntil` is
+exclusive. An unparseable date blocks access through that tuple. If access
+persists after expiry, use `explain()` to inspect other granting paths.
 
 ---
 
 ## Issue 8: Performance Problems
 
-### Slow check() calls
+Start with [the performance playbook](../../polizy-storage/references/PERFORMANCE.md). Compare SQL statements, rows returned, pool waits and p95 on a realistic page.
 
-**Diagnosis:**
-```typescript
-const start = Date.now();
-await authz.check({ ... });
-console.log("Check took:", Date.now() - start, "ms");
-```
-
-**Solutions:**
-1. Add database indexes
-2. Reduce group nesting
-3. Add caching layer
-4. Grant direct permissions for hot paths
-
-### Memory growing with InMemoryAdapter
-
-**Cause:** Expired tuples accumulating. (Expired conditions deny at check time,
-but the tuples remain stored.)
-
-**Solution:** Periodic cleanup:
-```typescript
-async function cleanup() {
-  const tuples = await authz.listTuples({});
-  const now = Date.now();
-
-  for (const tuple of tuples) {
-    const until = tuple.condition?.validUntil;
-    if (until && new Date(until).getTime() <= now) {
-      await authz.disallowAllMatching({
-        who: tuple.subject,
-        was: tuple.relation,
-        onWhat: tuple.object,
-      });
-    }
-  }
-}
-```
-
-### Repeated multi-action checks
-
-Don't loop `check()` per action. Use `listAccessibleObjects` (one resource type)
-or `checkMany` (one round of `(who, action, object)` questions). Within a single
-`check()`, the engine already memoizes shared subgraphs.
+- **Repeated checks.** Use `checkMany` on a bounded input and `withReadScope` for mixed operations. Reopen the scope after writes. Validate batch support on the snapshot reader.
+- **Slow single checks.** Inspect membership, parent and grant query plans. A large audience of individual grants may be better modeled as a shared group if revocation follows membership. Copying inherited grants as a shortcut changes semantics.
+- **Slow lists.** Use `someoneCan` for existence. For known IDs, skip discovery and batch the checks. Compare on-demand reads with preload only when the complete visible table fits comfortably in memory.
+- **Memory growth.** Check retained scopes and full-table preload first. Expired tuples stay stored. Use [guarded cleanup](../../polizy-patterns/references/TIME-LIMITED.md#expired-permission-cleanup) for long-lived stores.
 
 ---
 
@@ -646,22 +572,12 @@ When `temp_viewer` expires, the `viewer` tuple is untouched.
 
 ## Issue 13: Revocation Removed More Than Expected
 
-### Symptom (0.2.x and earlier, Prisma)
+With `disallowAllMatching`, supply `who`, `was` and `onWhat` to target one tuple.
+When `who` is present, `onWhat` matches the object, even for a self-link. Without
+`who`, `onWhat` can match either endpoint. Check the returned deletion count.
 
-`removeParent`, `removeMember`, or a single-tuple `disallowAllMatching({ who,
-was, onWhat })` deleted extra tuples — e.g. removing a child's parent link also
-dropped the parent's own parent link.
-
-### Cause
-
-The 0.2.x and earlier Prisma adapter dropped the `who` constraint on delete, so the filter
-matched too broadly.
-
-### Fix
-
-Version 0.3.0 restored the `who` constraint. Current adapters also restrict
-`onWhat` to the object when `who` is present, even for a self-link. Without
-`who`, `onWhat` can match either endpoint. Recheck revocation paths after upgrading.
+Use `removeMember` and `removeParent` for specific membership and hierarchy links.
+Supply `as` when several relations are eligible and no default is configured.
 
 ---
 
@@ -676,7 +592,7 @@ const schema = defineSchema({ ... });
 
 ### Cause
 
-0.3.0 validates the model at definition time (0.2.x and earlier only `console.warn`ed):
+`defineSchema` validates references at definition time. Check for either of these problems.
 
 - an action in `actionToRelations` maps to a **relation that isn't defined** in
   `relations`, or
@@ -701,16 +617,9 @@ hierarchyPropagation: {
 
 ---
 
-## Issue 15: No Console Warnings Anymore
+## Issue 15: Missing Log Messages
 
-### Symptom
-
-You relied on polizy printing depth/empty-filter warnings to `console`; in 0.3.0
-nothing appears.
-
-### Cause
-
-The library no longer writes to `console`. The default logger is a no-op.
+Polizy uses a no-op logger by default. Pass a logger to see depth and empty-filter warnings.
 
 ### Fix
 
@@ -738,27 +647,19 @@ When defining a role using `defineRole` or mapping via `roleRef`, a `SchemaError
 
 ### Cause
 
-RoleRegistry now rejects tenant ids containing `/` to prevent cross-tenant permissionMatrix contamination via prefix parsing.
+`RoleRegistry` reserves `/` as the separator between a tenant scope and a role name.
 
 ### Fix
 
-Ensure all tenant ids avoid containing the `/` character. If your tenant ids currently contain `/`, you must sanitize or map them to a safe value before calling `defineRole` or `roleRef`.
+Use stable, unambiguous tenant IDs and role names without `/`. Call `roleRef` to construct role IDs.
 
 ---
 
-## Issue 17: Stored Malformed Conditions Throwing TypeErrors
+## Issue 17: Malformed Stored Conditions
 
-### Symptom
-
-A check operation fails or throws `TypeError` mid-check when evaluating attributes or time windows.
-
-### Cause
-
-In version 0.5.0 and earlier, malformed condition structures inside the database could cause the check algorithm to crash with a `TypeError` when checking permissions.
-
-### Fix
-
-In version 0.6.0, condition shape validation is hardened (`isConditionValid`). Any malformed condition shape will now fail closed (evaluation returns `false`, denying access) instead of crashing mid-check. Ensure your conditions are clean and follow the correct `Condition` schema to avoid silent denials.
+Malformed conditions fail closed. Inspect the stored JSON, check each comparison
+operator and its value type, and verify the time bounds. Repair the condition at
+its source. Dropping invalid restrictions can create unconditional grants.
 
 ---
 
@@ -788,19 +689,10 @@ With a transaction client, the adapter has no `withSnapshot`, so `"strong"` chec
 
 ---
 
-## Issue 19: Writes From PrismaAdapter(tx) Survived a Rollback on Prisma 7 (Fixed in 0.7.0)
+## Issue 19: Ensuring Writes Roll Back With the Caller
 
-### Symptom (0.6.x)
-
-In 0.6.x:
-
-- On **Prisma 6**, passing a transaction client `PrismaAdapter(tx)` threw `p.$transaction is not a function` on `write()` and on `consistency: "strong"` reads.
-- On **Prisma 7**, `write()` called `tx.$transaction([...])` (the batch form), which Prisma 7 runs as its own transaction — so grants written through `PrismaAdapter(tx)` stayed committed even when the caller's outer `$transaction` rolled back.
-
-### Cause
-
-0.6.x assumed every client passed to `PrismaAdapter` was a root client with `$transaction`.
-
-### Fix
-
-**Upgrade to 0.7.0.** `PrismaAdapter(tx)` and `PrismaRoleCatalog(tx)` now recognise Prisma's transaction clients by the mark Prisma puts on them, run `write()` upserts sequentially on `tx` so they roll back with the caller's transaction, and omit `withSnapshot`. Pass Prisma's `tx` itself, not a wrapper around it.
+Inside the transaction callback, bind both `PrismaAdapter(tx)` and
+`PrismaRoleCatalog(tx)` to the transaction client that Prisma supplies.
+Pass `tx` directly. Root clients or wrappers can run writes outside the
+intended transaction. Test rollback by throwing after the writes and checking
+both tuple and catalog rows from the root client.

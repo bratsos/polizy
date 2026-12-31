@@ -3,8 +3,8 @@
  *
  * Measures two things for a set of representative authorization workloads:
  *   - storage reads: how many findTuples/findSubjects/findObjects the engine
- *     issues for one operation (counted via a proxy adapter). This is the
- *     adapter-independent signal for the read-batching / memo work.
+ *     issues for one operation (counted via a single-key proxy adapter).
+ *     To measure batched SQL use the scale benchmark's queries script.
  *   - wall-clock: median ms over warmed-up iterations, using a plain
  *     InMemoryStorageAdapter.
  *
@@ -329,7 +329,7 @@ async function main() {
     );
   }
   process.stdout.write(
-    "\nreads = storage round-trips for one operation (lower is better).\n" +
+    "\nreads = single-key adapter calls for one operation (no batch hook).\n" +
       "Run `node --expose-gc` for steadier ms. See bench/README.md.\n",
   );
 }

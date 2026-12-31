@@ -27,7 +27,8 @@ refresh, and **Reset** re-seeds.
 ## Run it
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm build
 pnpm --filter example-permissions-matrix dev      # http://localhost:3002
 ```
 
@@ -62,3 +63,17 @@ await authz.check({ who: { type: "user", id: "alice" }, canThey: "issue_refunds"
 
 The only runtime string is the role **name**; the `can` actions are
 compile-time-checked (`grantToRole(role, "isue_refunds")` is a type error).
+
+## How the page reads and writes
+
+Each refresh reads tenant capabilities and catalog entries, loads role assignments
+with one typed ID array, and reads the booking links for the inspector. All four
+reads share a transaction. The inspector reuses the rows already fetched for
+the matrix. The access tester shares a read scope between `check` and `explain`.
+After any mutation the UI reads a fresh snapshot.
+
+Seeding stages the small fixture through the in-memory registry, then writes the
+tuples and role catalog in two bulk statements in the same transaction. Live
+edits continue to use the registry. See the [shared PGlite adapter](../pglite-storage)
+for the query and indexing decisions. This client-side demo is educational.
+Enforce authorization independently on the server in a real application.

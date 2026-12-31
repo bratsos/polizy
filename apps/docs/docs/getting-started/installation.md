@@ -8,11 +8,9 @@ import TabItem from '@theme/TabItem';
 
 # Installation
 
-Getting started with **polizy** is straightforward. Because it is built from the ground up for modern Node.js and TypeScript, it has only two small runtime dependencies (`fast-equals` and `tslib`), while `@prisma/client` is an optional peer dependency needed only if you use the Prisma adapter.
+Use Node.js `22.11.0` or later. The package supports ES modules and CommonJS and includes TypeScript declarations.
 
-Let's add it to your project!
-
-## 1. Install the Package
+## Install the Package
 
 Install `polizy` using your package manager of choice:
 
@@ -40,19 +38,9 @@ yarn add polizy
   </TabItem>
 </Tabs>
 
-## Requirements & Compatibility
-
-To use polizy, ensure your environment meets the following conditions:
-
-- **Node.js**: Version `22.11.0` or higher.
-- **ES Modules (ESM)**: polizy is published as a pure ESM package. Your project must be configured as an ESM project (e.g., containing `"type": "module"` in your `package.json`, or using `.mts`/`.mjs` extensions).
-- **TypeScript**: polizy ships with its own TypeScript types built-in. No additional `@types/` packages or extra compiler configurations are required.
-
 ## Pick a Storage Adapter
 
-All the relationship tuples that polizy manages—such as who is an owner or editor of a document—are stored in a **Storage Adapter**. 
-
-For local development, testing, and learning in this tutorial, we will use the built-in **In-Memory Storage Adapter**. This adapter stores all relationships in memory, meaning data is reset every time your application restarts—which is perfect for experimenting!
+The storage adapter holds relationship tuples. Use `InMemoryStorageAdapter` for the quickstart, tests and experiments. Its data lives only for the lifetime of the adapter.
 
 ```typescript
 import { InMemoryStorageAdapter } from "polizy";
@@ -60,23 +48,14 @@ import { InMemoryStorageAdapter } from "polizy";
 const storage = new InMemoryStorageAdapter();
 ```
 
-:::tip[Production Storage]
-
-For production environments where you want to persist relationships in a database, check out the [Storage Overview](../storage/overview.md) guide.
-
-:::
+For persistent data, [choose a storage adapter](../storage/overview.md). The [Prisma guide](../storage/prisma.md) covers `@prisma/client` for Prisma 6 and 7 and `@prisma/orm-postgres` for Prisma 8.
 
 ## Verify Your Installation
 
-To verify that polizy has been successfully installed and can be imported, create a test file (e.g., `test.ts` or `test.js`) and run the following code:
+Run this command from your project directory. It should print `function`.
 
-```typescript
-import { defineSchema } from "polizy";
-
-// If this prints without error, you're ready!
-console.log("polizy is installed and ready to go!");
+```bash
+node --input-type=module -e 'import { defineSchema } from "polizy"; console.log(typeof defineSchema)'
 ```
 
-Now that you have polizy installed, let's build your first authorization check!
-
-**Next: [Head to the Quickstart](./quickstart.md)**
+[Run the quickstart](./quickstart.md) to create and check your first grants.

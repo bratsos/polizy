@@ -168,39 +168,31 @@ function buildTuples(scale: Scale): RawTuple[] {
   return rows;
 }
 
-const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
-
-/** Generate a dataset and bulk-insert it. Returns the total tuple count. */
+/** Bulk-load a deterministic fixture. Fail on duplicate facts so a broken
+ * generator cannot silently change the workload. Refresh planner statistics
+ * before measuring any read path. */
 export async function generate(
   db: PGlite,
   scale: Scale,
   onProgress?: (done: number, total: number) => void,
 ): Promise<number> {
-  await db.exec("TRUNCATE polizy_tuple");
-  const rows = buildTuples(scale);
-  const BATCH = 5_000;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const chunk = rows.slice(i, i + BATCH);
-    const values = chunk
-      .map(
-        (t) =>
-          `(${q(t.id)},${q(t.st)},${q(t.si)},${q(t.rel)},${q(t.ot)},${q(t.oi)})`,
-      )
-      .join(",");
-    await db.exec(
-      `INSERT INTO polizy_tuple (id, subject_type, subject_id, relation, object_type, object_id)
-       VALUES ${values} ON CONFLICT DO NOTHING;`,
-    );
-    onProgress?.(Math.min(i + BATCH, rows.length), rows.length);
-  }
-  return countTuples(db);
-}
-
-export async function countTuples(db: PGlite): Promise<number> {
-  const { rows } = await db.query<{ n: number }>(
-    "SELECT COUNT(*)::int AS n FROM polizy_tuple",
-  );
-  return rows[0]?.n ?? 0;
+  const tuples = buildTuples(scale);
+  const batch = 5_000;
+  await db.transaction(async (tx) => {
+    await tx.exec("TRUNCATE polizy_tuple");
+    for (let i = 0; i < tuples.length; i += batch) {
+      const chunk = tuples.slice(i, i + batch);
+      await tx.query(
+        `INSERT INTO polizy_tuple (id, subject_type, subject_id, relation, object_type, object_id)
+         SELECT id, st, si, rel, ot, oi FROM jsonb_to_recordset($1::jsonb)
+           AS input(id text,st text,si text,rel text,ot text,oi text)`,
+        [JSON.stringify(chunk)],
+      );
+      onProgress?.(i + chunk.length, tuples.length);
+    }
+    await tx.exec("ANALYZE polizy_tuple");
+  });
+  return tuples.length;
 }
 
 export function makeAuthz(
@@ -221,8 +213,8 @@ export function makeAuthz(
 }
 
 /** Boot PGlite and migrate. In-memory by default (`dataDir` omitted); pass an
- *  `idb://`/path data dir only when persistence is wanted — note that the
- *  IndexedDB VFS adds ~100× per-query I/O, so the benchmark uses in-memory. */
+ *  `idb://`/path data dir only when persistence is wanted.
+ *  The benchmark uses an in-memory database to exclude IndexedDB I/O. */
 export async function bootDb(dataDir?: string): Promise<PGlite> {
   const db = dataDir ? new PGlite(dataDir) : new PGlite();
   await db.waitReady;

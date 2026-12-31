@@ -4,15 +4,23 @@ import {
   type ExplainNode,
   type ExplainResult,
   everyone,
+  InMemoryRoleCatalog,
+  InMemoryStorageAdapter,
+  type RoleCatalogRecord,
   RoleRegistry,
   type SchemaObjectTypes,
   type SchemaSubjectTypes,
   type StoredTuple,
 } from "polizy";
-import { createPGliteAdapter, POLIZY_TUPLE_DDL } from "./pglite-adapter.ts";
+import {
+  type Connection,
+  createPGliteAdapter,
+  POLIZY_TUPLE_DDL,
+} from "./pglite-adapter.ts";
 import {
   createPGliteRoleCatalog,
   POLIZY_ROLE_DDL,
+  upsertRoles,
 } from "./pglite-role-catalog.ts";
 import { type Action, GRANTABLE, schema } from "./schema.ts";
 import { SEED, type SeedUser } from "./seed.ts";
@@ -38,6 +46,33 @@ export interface MatrixSnapshot {
 const ws = (id: WorkspaceId) => ({ type: "workspace" as const, id });
 const EVERYONE = everyone("user");
 
+type SubjectType = SchemaSubjectTypes<typeof schema>;
+type ObjectType = SchemaObjectTypes<typeof schema>;
+
+function connect(db: Connection, onRead?: (rows: StoredTuple[]) => void) {
+  const storage = createPGliteAdapter<SubjectType, ObjectType>(db, onRead);
+  const authz = new AuthSystem({
+    storage,
+    schema,
+    defaultGroupRelation: "member",
+  });
+  const roles = new RoleRegistry(authz, schema, {
+    catalog: createPGliteRoleCatalog(db),
+  });
+  return { storage, authz, roles };
+}
+
+// Stage the fixture through the same typed role APIs as live edits. This
+// preserves the registry's validation and role key format without one SQL
+// statement per parent, role, catalog lookup, or membership.
+class SeedCatalog extends InMemoryRoleCatalog {
+  readonly recordsToInsert: RoleCatalogRecord[] = [];
+  override async upsert(record: RoleCatalogRecord) {
+    await super.upsert(record);
+    this.recordsToInsert.push(record);
+  }
+}
+
 /**
  * A thin, framework-agnostic facade over polizy's RoleRegistry for the demo.
  *
@@ -53,19 +88,9 @@ export class AuthStore {
 
   private constructor(db: PGlite) {
     this.db = db;
-    this.authz = new AuthSystem({
-      storage: createPGliteAdapter<
-        SchemaSubjectTypes<typeof schema>,
-        SchemaObjectTypes<typeof schema>
-      >(db),
-      schema,
-      // The scaffold adds a second group relation (`assignee`); keep the app's
-      // own `member` relation inferred for addMember without `as`.
-      defaultGroupRelation: "member",
-    });
-    this.roles = new RoleRegistry(this.authz, schema, {
-      catalog: createPGliteRoleCatalog(db),
-    });
+    const { authz, roles } = connect(db);
+    this.authz = authz;
+    this.roles = roles;
   }
 
   /**
@@ -73,48 +98,61 @@ export class AuthStore {
    * `"idb://polizy-matrix"`) to persist per-visitor in IndexedDB; omit it for an
    * in-memory database (used by the headless demo / Node).
    */
-  static async boot(dataDir?: string): Promise<AuthStore> {
-    const db = dataDir ? new PGlite(dataDir) : new PGlite();
+  static async boot(source?: string | PGlite): Promise<AuthStore> {
+    const db =
+      typeof source === "string"
+        ? new PGlite(source)
+        : (source ?? new PGlite());
     await db.waitReady;
     await db.exec(`${POLIZY_TUPLE_DDL}\n${POLIZY_ROLE_DDL}`);
     const store = new AuthStore(db);
-    const { rows } = await db.query<{ n: number }>(
-      "SELECT COUNT(*)::int AS n FROM polizy_tuple",
-    );
-    if (!rows[0] || rows[0].n === 0) await store.seed();
+    const { rows } = await db.query("SELECT 1 FROM polizy_tuple LIMIT 1");
+    if (!rows.length) await store.seed();
     return store;
   }
 
   /** Wipe and re-seed (the demo's "Reset" button). */
   async reset(): Promise<void> {
-    await this.db.exec("TRUNCATE polizy_tuple, polizy_role");
-    await this.seed();
+    await this.seed(true);
   }
 
   /** Seed two workspaces with divergent roles, members, and bookings. */
-  async seed(): Promise<void> {
+  async seed(reset = false): Promise<void> {
+    const catalog = new SeedCatalog();
+    const authz = new AuthSystem({
+      schema,
+      storage: new InMemoryStorageAdapter<SubjectType, ObjectType>(),
+      defaultGroupRelation: "member",
+    });
+    const roles = new RoleRegistry(authz, schema, { catalog });
     for (const workspace of SEED.workspaces) {
       for (const booking of workspace.bookings) {
-        await this.authz.setParent({
+        await authz.setParent({
           child: { type: "booking", id: booking.id },
           parent: ws(workspace.id),
         });
       }
       for (const role of workspace.roles) {
-        const ref = await this.roles.defineRole({
+        const ref = await roles.defineRole({
           tenant: ws(workspace.id),
           name: role.name,
           label: role.label,
           can: role.can,
         });
         for (const userId of role.members) {
-          await this.roles.assignRole({ type: "user", id: userId }, ref);
+          await roles.assignRole({ type: "user", id: userId }, ref);
         }
         if (role.everyone) {
-          await this.roles.assignRole(EVERYONE, ref);
+          await roles.assignRole(EVERYONE, ref);
         }
       }
     }
+    const tuples = await authz.listTuples({});
+    await this.db.transaction(async (tx) => {
+      if (reset) await tx.exec("TRUNCATE polizy_tuple, polizy_role");
+      await createPGliteAdapter(tx).write(tuples);
+      await upsertRoles(tx, catalog.recordsToInsert);
+    });
   }
 
   private ref(workspace: WorkspaceId, name: string) {
@@ -133,7 +171,9 @@ export class AuthStore {
   }
 
   async deleteRole(workspace: WorkspaceId, name: string) {
-    await this.roles.deleteRole(this.ref(workspace, name));
+    // Keep tuple and catalog changes in one transaction for multi-step edits.
+    const ref = this.ref(workspace, name);
+    await this.db.transaction((tx) => connect(tx).roles.deleteRole(ref));
   }
 
   async toggle(
@@ -143,14 +183,17 @@ export class AuthStore {
     on: boolean,
   ) {
     const ref = this.ref(workspace, role);
-    if (on) await this.roles.grantToRole(ref, action);
-    else await this.roles.revokeFromRole(ref, action);
+    await this.db.transaction(async (tx) => {
+      const { roles } = connect(tx);
+      if (on) await roles.grantToRole(ref, action);
+      else await roles.revokeFromRole(ref, action);
+    });
   }
 
   async assign(workspace: WorkspaceId, role: string, userId: string) {
-    await this.roles.assignRole(
-      { type: "user", id: userId },
-      this.ref(workspace, role),
+    const ref = this.ref(workspace, role);
+    await this.db.transaction((tx) =>
+      connect(tx).roles.assignRole({ type: "user", id: userId }, ref),
     );
   }
 
@@ -162,9 +205,8 @@ export class AuthStore {
   }
 
   async setEveryone(workspace: WorkspaceId, role: string, on: boolean) {
-    const ref = this.ref(workspace, role);
-    if (on) await this.roles.assignRole(EVERYONE, ref);
-    else await this.roles.unassignRole(EVERYONE, ref);
+    if (on) await this.assign(workspace, role, EVERYONE.id);
+    else await this.unassign(workspace, role, EVERYONE.id);
   }
 
   // --- reads ---------------------------------------------------------------
@@ -196,42 +238,75 @@ export class AuthStore {
     });
   }
 
-  /** Everything the UI needs to render a workspace, in one batch. */
+  /** The live tester needs both the decision and path. Share the reads. */
+  inspect(
+    workspace: WorkspaceId,
+    userId: string,
+    action: Action,
+    bookingId?: string,
+  ) {
+    const request = {
+      who: { type: "user" as const, id: userId },
+      canThey: action,
+      onWhat: bookingId
+        ? { type: "booking" as const, id: bookingId }
+        : ws(workspace),
+    };
+    return this.authz.withReadScope((scope) =>
+      Promise.all([scope.check(request), scope.explain(request)]),
+    );
+  }
+
+  /** Read each part of this workspace in bulk, independent of the role count. */
   async snapshot(workspace: WorkspaceId): Promise<MatrixSnapshot> {
     const seed = SEED.workspaces.find((w) => w.id === workspace);
     const users = SEED.users;
-    const matrix = await this.roles.permissionMatrix(ws(workspace));
-
-    const roles: RoleColumn[] = [];
-    for (const role of matrix.roles) {
-      const members = await this.roles.listRoleMembers(
-        this.ref(workspace, role.name),
-      );
-      const memberIds = new Set(members.map((m) => m.id));
-      roles.push({
-        name: role.name,
-        label: role.label ?? role.name,
-        can: role.can,
-        members: users.filter((u) => memberIds.has(u.id)),
-        everyone: memberIds.has("*"),
+    const tenant = ws(workspace);
+    return this.db.transaction(async (tx) => {
+      // Collect the tenant capabilities and assignments already read for the
+      // matrix. Only the inspector needs the extra booking parent links.
+      const tuples = new Map<string, StoredTuple>();
+      const { storage, roles: registry } = connect(tx, (rows) => {
+        for (const row of rows) tuples.set(row.id, row);
       });
-    }
-    roles.sort((a, b) => a.label.localeCompare(b.label));
-
-    const tuples = await this.authz.listTuples({});
-    return {
-      permissions: [...GRANTABLE],
-      roles,
-      bookings: seed?.bookings ?? [],
-      users,
-      tuples: tuples.filter(
-        (t) =>
-          t.object.id === workspace ||
-          t.object.id.startsWith(`workspace:${workspace}/`) ||
-          t.subject.id.startsWith(`workspace:${workspace}/`) ||
-          (seed?.bookings ?? []).some((b) => b.id === t.subject.id),
-      ),
-    };
+      const matrix = await registry.permissionMatrix(tenant);
+      const columns = matrix.roles.map((role) => ({
+        ...role,
+        id: registry.roleRef(tenant, role.name).id,
+      }));
+      const assignments = await storage.findTuplesBatch({
+        by: "object",
+        type: schema.roleScaffold.roleType,
+        ids: columns.map((role) => role.id),
+        relations: [schema.roleScaffold.assigneeRelation],
+      });
+      await storage.findTuples({ object: tenant, relation: "parent" });
+      const byRole = new Map<string, Set<string>>();
+      for (const { subject, object } of assignments) {
+        if (subject.type !== "user") continue;
+        const members = byRole.get(object.id) ?? new Set<string>();
+        members.add(subject.id);
+        byRole.set(object.id, members);
+      }
+      const roles: RoleColumn[] = columns.map((role) => {
+        const memberIds = byRole.get(role.id);
+        return {
+          name: role.name,
+          label: role.label ?? role.name,
+          can: role.can,
+          members: users.filter((u) => memberIds?.has(u.id)),
+          everyone: memberIds?.has(EVERYONE.id) ?? false,
+        };
+      });
+      roles.sort((a, b) => a.label.localeCompare(b.label));
+      return {
+        permissions: [...GRANTABLE],
+        roles,
+        bookings: seed?.bookings ?? [],
+        users,
+        tuples: [...tuples.values()],
+      };
+    });
   }
 }
 

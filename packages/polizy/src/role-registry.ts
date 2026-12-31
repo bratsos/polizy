@@ -69,29 +69,28 @@ export interface RoleCatalogStore {
 
 /** An in-process {@link RoleCatalogStore} (tests, dev, single-process apps). */
 export class InMemoryRoleCatalog implements RoleCatalogStore {
-  private readonly records = new Map<string, RoleCatalogRecord>();
-  private k(tenant: string, key: string) {
-    return JSON.stringify([tenant, key]);
-  }
+  private readonly records = new Map<string, Map<string, RoleCatalogRecord>>();
   async upsert(record: RoleCatalogRecord): Promise<void> {
-    this.records.set(this.k(record.tenant, record.key), {
-      ...record,
-      actions: [...record.actions],
-    });
+    let tenant = this.records.get(record.tenant);
+    if (!tenant) {
+      tenant = new Map();
+      this.records.set(record.tenant, tenant);
+    }
+    tenant.set(record.key, { ...record, actions: [...record.actions] });
   }
   async remove(tenant: string, key: string): Promise<void> {
-    this.records.delete(this.k(tenant, key));
+    const roles = this.records.get(tenant);
+    if (roles?.delete(key) && !roles.size) this.records.delete(tenant);
   }
   async get(tenant: string, key: string): Promise<RoleCatalogRecord | null> {
-    const r = this.records.get(this.k(tenant, key));
+    const r = this.records.get(tenant)?.get(key);
     return r ? { ...r, actions: [...r.actions] } : null;
   }
   async list(tenant: string): Promise<RoleCatalogRecord[]> {
-    const out: RoleCatalogRecord[] = [];
-    for (const r of this.records.values()) {
-      if (r.tenant === tenant) out.push({ ...r, actions: [...r.actions] });
-    }
-    return out;
+    return Array.from(this.records.get(tenant)?.values() ?? [], (r) => ({
+      ...r,
+      actions: [...r.actions],
+    }));
   }
 }
 
@@ -116,6 +115,7 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
   private readonly assigneeRelation: string;
   private readonly capPrefix: string;
   private readonly grantable: ReadonlySet<string>;
+  private readonly capabilities: TypedRelation<S>[];
   private readonly catalog?: RoleCatalogStore;
 
   constructor(
@@ -134,6 +134,7 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
     this.assigneeRelation = scaffold.assigneeRelation;
     this.capPrefix = scaffold.capPrefix;
     this.grantable = new Set(scaffold.grantable);
+    this.capabilities = [...this.grantable].map((a) => this.capFor(a));
     this.catalog = opts?.catalog;
   }
 
@@ -350,7 +351,10 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
    * scoped directly to the tenant object.
    */
   async getRolePermissions(role: RoleRef<S>): Promise<GrantableAction<S>[]> {
-    const tuples = await this.authz.listTuples({ subject: this.bare(role) });
+    const tuples = await this.authz.listTuples({
+      subject: this.bare(role),
+      relation: this.capabilities,
+    });
     const actions = new Set<string>();
     for (const t of tuples) {
       if (!t.relation.startsWith(this.capPrefix)) continue;
@@ -371,7 +375,7 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
     const seen = new Set<string>();
     const out: Subject<SchemaSubjectTypes<S>>[] = [];
     for (const t of tuples) {
-      const k = `${t.subject.type}:${t.subject.id}`;
+      const k = JSON.stringify([t.subject.type, t.subject.id]);
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(t.subject as Subject<SchemaSubjectTypes<S>>);
@@ -408,7 +412,10 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
     const permissions = [...this.grantable] as GrantableAction<S>[];
 
     // One read: all capability tuples scoped to the tenant object.
-    const capTuples = await this.authz.listTuples({ object: tenant });
+    const [capTuples, catalogRoles] = await Promise.all([
+      this.authz.listTuples({ object: tenant, relation: this.capabilities }),
+      this.catalog?.list(this.tenantKey(tenant)),
+    ]);
     const byRoleId = new Map<string, Set<string>>();
     for (const t of capTuples) {
       if (t.subject.type !== this.roleType) continue;
@@ -429,8 +436,8 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
     >();
 
     // Catalog roles are authoritative for existence + labels (incl. empty roles).
-    if (this.catalog) {
-      for (const rec of await this.catalog.list(this.tenantKey(tenant))) {
+    if (catalogRoles) {
+      for (const rec of catalogRoles) {
         const id = this.roleRef(tenant, rec.key).id;
         const fromTuples = byRoleId.get(id);
         // The catalog caches actions across every resource. Only tuples on
@@ -461,8 +468,16 @@ export class RoleRegistry<S extends AnyRoleScaffoldedSchema> {
   private async syncCatalogActions(role: RoleRef<S>): Promise<void> {
     if (!this.catalog) return;
     const tenant = this.tenantKey(role.tenant);
-    const existing = await this.catalog.get(tenant, role.name);
-    const actions = await this.getRolePermissions(role);
+    const [existing, actions] = await Promise.all([
+      this.catalog.get(tenant, role.name),
+      this.getRolePermissions(role),
+    ]);
+    if (
+      existing &&
+      existing.actions.length === actions.length &&
+      existing.actions.every((action, i) => action === actions[i])
+    )
+      return;
     await this.catalog.upsert({
       tenant,
       key: role.name,

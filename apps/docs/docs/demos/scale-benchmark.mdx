@@ -4,7 +4,7 @@ title: Scale Benchmark
 hide_table_of_contents: true
 ---
 
-A performance playground over tens of thousands of tuples, running a real Postgres in your browser via PGlite. Generate a dataset and benchmark each read path: `check` / `explain` stay roughly constant-time as the table grows, while `listSubjects` / `listAccessibleObjects` are output-linear — sub-second even at ~83k tuples.
+Generate a graph with folders, teams and documents in PGlite in your browser. Compare checks, batches and listings at each size. Timings depend on the graph, hardware and adapter. A remote database also adds network and pool costs.
 
 <iframe
   src="https://bench.polizy.dev"

@@ -69,6 +69,77 @@ describe("Prisma 8", () => {
     assert.equal(left.length, 0, "the writes rolled back with the caller");
   });
 
+  it("batches conflicts without losing conditions, IDs or intermediate results", async () => {
+    const adapter = PrismaAdapter(db);
+    const tuples = Array.from({ length: 129 }, (_, i) => ({
+      subject: { type: "user", id: `member-${i}` },
+      relation: "manager",
+      object: property,
+    }));
+    const [first, second] = tuples;
+    assert.ok(first && second);
+    const earlier = { validUntil: new Date("2030-01-01T00:00:00Z") };
+    const later = { validUntil: new Date("2040-01-01T00:00:00Z") };
+    const original = await adapter.write([
+      { ...first, condition: earlier },
+      ...tuples.slice(1),
+    ]);
+    const saved = await adapter.write([
+      ...tuples,
+      { ...first, condition: later },
+      first,
+      { ...second, condition: earlier },
+    ]);
+    assert.deepEqual(saved.slice(0, tuples.length), original);
+    assert.deepEqual(
+      saved.slice(-3).map((t) => t.condition),
+      [later, later, earlier],
+    );
+    assert.deepEqual(
+      saved.slice(-3).map((t) => t.id),
+      [original[0]?.id, original[0]?.id, original[1]?.id],
+    );
+    assert.ok(adapter.findTuplesBatch);
+    const batch = {
+      by: "subject",
+      type: "user",
+      ids: [first.subject.id, second.subject.id],
+    } as const;
+    const matches = await adapter.findTuplesBatch({
+      ...batch,
+      relations: ["manager", "not-found"],
+    });
+    assert.equal(matches.length, 2);
+    assert.deepEqual(
+      matches.find((t) => t.subject.id === first.subject.id),
+      saved.at(-2),
+    );
+    assert.deepEqual(
+      matches.find((t) => t.subject.id === second.subject.id),
+      saved.at(-1),
+    );
+    assert.deepEqual(
+      await adapter.findTuplesBatch({ ...batch, relations: ["not-found"] }),
+      [],
+    );
+  });
+
+  it("rolls back an earlier bulk insert when a later chunk fails", async () => {
+    const adapter = PrismaAdapter(db);
+    const tuples = Array.from({ length: 128 }, (_, i) => ({
+      subject: { type: "user", id: `member-${i}` },
+      relation: "manager",
+      object: property,
+    }));
+    await assert.rejects(
+      adapter.write([
+        ...tuples,
+        { subject: alice, relation: undefined as never, object: account },
+      ]),
+    );
+    assert.deepEqual(await adapter.findTuples({}), []);
+  });
+
   it("checks and explains through a transaction-bound adapter", async () => {
     await db.transaction(async (tx) => {
       const authz = new AuthSystem({ storage: PrismaAdapter(tx), schema });
@@ -109,6 +180,16 @@ describe("Prisma 8", () => {
         { subject: alice, relation: "manager", object: property },
       ]);
       assert.equal((await reader.findTuples({})).length, 0);
+      assert.ok(reader.findTuplesBatch);
+      assert.deepEqual(
+        await reader.findTuplesBatch({
+          by: "subject",
+          type: alice.type,
+          ids: [alice.id],
+          relations: ["manager"],
+        }),
+        [],
+      );
     });
     assert.equal((await adapter.findTuples({})).length, 1);
   });

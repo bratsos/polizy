@@ -13,5 +13,7 @@ Polizy is a Zanzibar-inspired, relationship-based authorization library for Node
 
 ## Quick Links
 
-- [API Reference](../../dist/index.d.ts) - TypeScript types and method signatures
+- [API exports](../../src/index.ts) and [authorization methods](../../src/polizy.ts)
+- [Database performance playbook](../../skills/polizy-storage/references/PERFORMANCE.md)
+- [Storage and Prisma setup](../../../../apps/docs/docs/storage/prisma.md)
 - [Examples](../../src/scenarios/) - Real-world scenario tests

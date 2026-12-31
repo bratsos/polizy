@@ -176,6 +176,6 @@ await authz.removeMember({
 
 :::warning[Inference Behavior]
 
-The `as` parameter is optional and inferred automatically **only** when there is exactly one `group` relation defined in your schema.
+If you omit `as`, polizy uses `defaultGroupRelation` if configured, otherwise it infers the sole eligible group relation. The role scaffold excludes its reserved `assignee` from inference.
 
 :::

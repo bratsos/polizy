@@ -44,13 +44,13 @@ const config: Config = {
             'https://github.com/bratsos/polizy/tree/main/apps/docs/',
           async sidebarItemsGenerator({defaultSidebarItemsGenerator, ...args}) {
             const sidebarItems = await defaultSidebarItemsGenerator(args);
-            const transformItems = (items: any[]) => {
+            const transformItems = (items: typeof sidebarItems) => {
               const polizyCategory = items.find(item => item.type === 'category' && item.label === 'polizy');
-              if (polizyCategory && polizyCategory.items) {
+              if (polizyCategory?.type === 'category') {
                 const prismaStorageIndex = polizyCategory.items.findIndex(item => item.type === 'category' && (item.label === 'prisma-storage' || item.label === 'polizy/prisma-storage'));
                 if (prismaStorageIndex !== -1) {
                   const [prismaStorageCategory] = polizyCategory.items.splice(prismaStorageIndex, 1);
-                  prismaStorageCategory.label = 'polizy/prisma-storage';
+                  if (prismaStorageCategory.type === 'category') prismaStorageCategory.label = 'polizy/prisma-storage';
                   const polizyIndex = items.indexOf(polizyCategory);
                   items.splice(polizyIndex + 1, 0, prismaStorageCategory);
                 }

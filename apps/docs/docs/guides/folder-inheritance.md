@@ -98,7 +98,7 @@ console.log(canView); // true (inherited from parent "finance" folder)
 
 ## 5. Remove or move child resources
 
-To remove a child resource from its folder, use `removeParent`. They will immediately lose inherited permissions:
+Use `removeParent` to remove one link. Other granting paths can still give access.
 
 ```ts
 await authz.removeParent({
@@ -117,7 +117,7 @@ console.log(canViewAfter); // false
 
 :::tip[Moving Resources]
 
-To move an object to a new parent, run `removeParent` for the old parent and `setParent` for the new parent. Because these operations are lightweight, hierarchy updates resolve instantly.
+`setParent` adds a link. To move a resource, call `removeParent` for the source folder and `setParent` for the destination. Bind both calls and the resource update to the [same transaction](../storage/prisma.md) so they commit together.
 
 :::
 
@@ -127,7 +127,7 @@ To move an object to a new parent, run `removeParent` for the old parent and `se
 
 ### Multiple hierarchy relations (using the `as` parameter)
 
-If your schema defines more than one hierarchy relation (for example, `parent` for folders and `orgParent` for organizations), you must specify which relation to use with the `as` parameter:
+If your schema defines more than one hierarchy relation (for example, `parent` for folders and `orgParent` for organizations), use `as` to select a specific relation.
 
 ```ts
 // Schema with multiple hierarchy relations
@@ -166,6 +166,6 @@ await authz.removeParent({
 
 :::warning[Inference Behavior]
 
-The `as` parameter is optional and inferred automatically **only** when there is exactly one `hierarchy` relation defined in your schema.
+If you omit `as`, polizy uses `defaultHierarchyRelation` if configured, otherwise it infers the sole hierarchy relation.
 
 :::

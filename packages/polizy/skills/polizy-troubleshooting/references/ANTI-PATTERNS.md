@@ -1,6 +1,6 @@
 # Anti-Patterns: What NOT to Do
 
-Common mistakes that lead to problems (polizy 0.3.0). Avoid these patterns.
+Common mistakes that lead to problems. Avoid these patterns.
 
 ---
 
@@ -21,7 +21,7 @@ await authz.allow({ who: diana, toBe: "editor", onWhat: newDoc });
 
 - Creates N tuples instead of 1
 - Hard to audit ("who has access?" requires scanning all users)
-- When someone joins the team, you must add all existing permissions
+- When someone joins the team, you must recreate each grant
 - When someone leaves, you must find and remove all their permissions
 - Doesn't scale
 
@@ -95,7 +95,7 @@ actionToRelations: {
 - Violates principle of least privilege
 - Makes it impossible to grant partial access
 - "access" means nothing specific - unclear what it grants
-- Future changes require data migration
+- Renaming relations affects stored tuples
 
 ### The Solution
 
@@ -289,32 +289,20 @@ for (const action of actions) {
 
 ### Why It's Bad
 
-- N sequential database round trips
-- Latency adds up quickly (5 actions = 5x latency)
+- Separate readers repeat overlapping queries
+- Latency adds up across sequential calls
 - Redundant work (group expansion done N times)
 - Poor user experience (slow page loads)
 
 ### The Solution
 
 ```typescript
-// Use listAccessibleObjects for a single resource type
-const result = await authz.listAccessibleObjects({
-  who: user,
-  ofType: "document"
-});
-
-// Find permissions for specific document
-const docPermissions = result.accessible.find(
-  a => a.object.id === documentId
+// Check the known object directly. The questions share one reader.
+const actions = ["view", "edit", "delete", "share", "comment"] as const;
+const flags = await authz.checkMany(
+  actions.map(canThey => ({ who: user, canThey, onWhat: document })),
 );
-
-const permissions = {
-  view: docPermissions?.actions.includes("view") ?? false,
-  edit: docPermissions?.actions.includes("edit") ?? false,
-  delete: docPermissions?.actions.includes("delete") ?? false,
-  share: docPermissions?.actions.includes("share") ?? false,
-  comment: docPermissions?.actions.includes("comment") ?? false,
-};
+const permissions = Object.fromEntries(actions.map((action, i) => [action, flags[i]]));
 ```
 
 ---
@@ -399,7 +387,7 @@ await authz.allow({ who: newHire, toBe: "admin", onWhat: everything });
 // Grant the minimum access needed
 await authz.allow({ who: user, toBe: "viewer", onWhat: resource });
 
-// Upgrade only when necessary and with justification
+// Elevate access only when necessary and with justification
 await authz.allow({ who: user, toBe: "editor", onWhat: resource });
 
 // Reserve owner/admin for those who truly need it
@@ -434,10 +422,7 @@ await db.documents.delete({ where: { id: docId } });
 async function deleteDocument(docId: string) {
   const doc = { type: "document", id: docId };
 
-  // Clean up hierarchy
-  await authz.removeParent({ child: doc, parent: ... });
-
-  // Clean up permissions
+  // Remove all tuples touching this identity, including links to parents.
   await authz.disallowAllMatching({ onWhat: doc });
 
   // Then delete from database
@@ -496,8 +481,7 @@ To remove access someone already has, **revoke the granting tuple** with
 // Object ids that naturally contain "#"
 const issue = { type: "ticket", id: "PROJ#42" };
 
-// Assuming a grant on a "#"-bearing id behaves like 0.2.x and earlier prefix inheritance,
-// OR assuming "ticket" splits when it isn't in fieldLevelObjects
+// Assuming ticket IDs split without listing ticket in fieldLevelObjects
 await authz.allow({ who: alice, toBe: "viewer", onWhat: { type: "ticket", id: "PROJ" } });
 await authz.check({ who: alice, canThey: "view",
   onWhat: { type: "ticket", id: "PROJ#42" } }); // false — "ticket" isn't field-enabled
@@ -505,14 +489,10 @@ await authz.check({ who: alice, canThey: "view",
 
 ### Why It's Bad
 
-In 0.3.0 the `#` separator only splits ids whose **type** is listed in
-`fieldLevelObjects`. Two ways this bites:
-
-- You *want* field inheritance but forgot to opt the type in → base grants don't
-  reach `base#field`.
-- Your ids *happen* to contain `#` (commit shas, composite keys, ticket codes)
-  and you accidentally opt that type in → unintended privilege bleed (the exact
-  0.2.x and earlier footgun this change closes).
+Only types listed in `fieldLevelObjects` split on the `#` separator.
+Omitting a field-enabled type prevents a base grant from reaching `base#field`.
+Enabling a type whose IDs naturally contain `#` can accidentally grant access
+to every ID with the same base.
 
 ### The Solution
 
@@ -577,7 +557,7 @@ Before deploying, verify you're not:
 - [ ] Checking permissions after performing actions
 - [ ] Silently hiding features without feedback
 - [ ] Storing workflow state in authorization
-- [ ] Checking multiple actions in loops (use `listAccessibleObjects`/`checkMany`)
+- [ ] Checking multiple actions in loops (use `checkMany`)
 - [ ] Creating type-specific relations
 - [ ] Granting admin/owner by default
 - [ ] Leaving orphaned permissions on delete

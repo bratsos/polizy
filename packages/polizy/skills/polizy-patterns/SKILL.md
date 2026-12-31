@@ -1,6 +1,6 @@
 ---
 name: polizy-patterns
-description: Implementation patterns for polizy authorization. Use when implementing team access, folder inheritance, field-level permissions, temporary access, revocation, or any specific authorization scenario.
+description: Implementation patterns for polizy authorization. Use when implementing team access, folder inheritance, field-level permissions, temporary access, revocation, batch grants, checkMany, list endpoints or permission matrices.
 license: MIT
 metadata:
   author: bratsos
@@ -10,7 +10,7 @@ metadata:
 
 # Polizy Implementation Patterns
 
-Copy-paste patterns for common authorization scenarios.
+Use `checkMany` for a page of known objects and `allowMany` for bounded batches of independent grants. A request-local `withReadScope` shares reads across different operations. Open a fresh scope after writes. See the [performance playbook](../polizy-storage/references/PERFORMANCE.md) for query counts, indexes and preload tradeoffs.
 
 ## When to Apply
 
@@ -38,19 +38,17 @@ Copy-paste patterns for common authorization scenarios.
 | Share dialog / access audit | Reverse expansion | [Pattern 12](#pattern-12-who-can-access-this-listsubjects) |
 | Debugging "why allowed/denied" | Explain | [Pattern 13](#pattern-13-debugging-with-explain) |
 | End users define their own roles / permissions matrix | Runtime Custom Roles | [references/RUNTIME-ROLES.md](references/RUNTIME-ROLES.md) |
-| Temporary/ephemeral checks | Read-Your-Writes | [Pattern 14](#pattern-14-read-your-writes--contextual-tuples) |
+| Temporary/ephemeral checks | Read-Your-Writes | [Pattern 15](#pattern-15-read-your-writes--contextual-tuples) |
 
-> **0.3.0 quick notes used throughout these patterns**
+> **Grant and relation rules**
 >
 > - `allow()`, `addMember()`, and `setParent()` are **idempotent** on
->   `(subject, relation, object)`. Re-granting the same triple updates the
->   condition rather than adding a row — so you can't keep a standing grant and a
->   temporary grant that differ *only* by condition on the same triple. Use
+>   `(subject, relation, object)`. A supplied condition replaces the whole stored
+>   condition. Omission preserves it. For standing and temporary grants, use
 >   **distinct relations** (e.g. `viewer` standing vs `temp_viewer` time-boxed).
 > - Field-level ids are **opt-in**: declare `fieldLevelObjects: ["document", ...]`.
-> - `addMember`/`setParent`/`removeMember`/`removeParent` take an optional
->   `as: "<relation>"`, **required** only when the schema declares more than one
->   group/hierarchy relation.
+> - Pass `as` to `addMember`, `setParent`, `removeMember` and `removeParent`
+>   when several relations are eligible and no default is configured.
 
 ---
 
@@ -115,9 +113,7 @@ relations: {
 }
 ```
 
-> With exactly one group relation, `addMember`/`removeMember` infer it. If you
-> declare more than one (e.g. `member` and `orgMember`), pass
-> `as: "member"` on every member write/remove or it throws a `SchemaError`.
+> `addMember` and `removeMember` infer one eligible group relation. The role scaffold excludes `assignee` from inference. With several eligible relations pass `as` or configure `defaultGroupRelation`.
 
 ---
 
@@ -159,14 +155,13 @@ hierarchyPropagation: {
 ```
 
 > With exactly one hierarchy relation, `setParent`/`removeParent` infer it. With
-> more than one, pass `as: "parent"` (or the relevant relation name).
+> more than one, pass `as` or configure `defaultHierarchyRelation`.
 
 ---
 
 ## Pattern 4: Field-Level Permissions
 
-Grant access to specific fields within a record. **Field-level ids are opt-in in
-0.3.0** — list the object types that use them in `fieldLevelObjects`:
+Grant access to specific fields by listing the object types that use them in `fieldLevelObjects`.
 
 ```typescript
 const schema = defineSchema({
@@ -251,10 +246,9 @@ await authz.allow({
 });
 ```
 
-> **0.3.0 gotcha:** `allow()` is idempotent on `(subject, relation, object)`. You
-> can NOT have a standing grant and a temporary grant on the **same triple** —
-> the second call overwrites the first's condition. Model "standing + temporary"
-> with **distinct relations**:
+> `allow()` is idempotent on `(subject, relation, object)`. Supplying `when`
+> replaces the entire condition and omitting it preserves the condition. Use
+> distinct relations for standing and temporary grants.
 >
 > ```typescript
 > // Standing viewer (permanent)
@@ -271,9 +265,9 @@ await authz.allow({
 
 ## Pattern 6: Revocation
 
-Remove permissions. In 0.3.0 these deletes are **precise** — a single-tuple
-`disallowAllMatching({ who, was, onWhat })`, `removeMember`, and `removeParent`
-no longer over-delete unrelated tuples on either adapter.
+Use `disallowAllMatching({ who, was, onWhat })` for one tuple. Without `who`,
+`onWhat` matches either endpoint. Use `removeMember` and `removeParent` to
+remove individual membership and hierarchy links.
 
 ```typescript
 // Remove specific permission
@@ -304,7 +298,7 @@ await authz.removeMember({
 await authz.removeMember({
   member: { type: "user", id: "alice" },
   group: { type: "org", id: "acme" },
-  as: "orgMember"  // required when >1 group relation exists
+  as: "orgMember"  // Select the organization membership relation.
 });
 ```
 
@@ -312,7 +306,7 @@ await authz.removeMember({
 
 ## Pattern 7: Listing Accessible Objects
 
-Find what a user can access.
+Use this when discovering objects. Reuse the returned `actions` for each object. If you already have IDs, follow Pattern 11. Both resolved lists apply pagination after graph resolution. Use `someoneCan` for subject existence and the count methods for exact totals.
 
 ```typescript
 // List all documents alice can access
@@ -391,7 +385,7 @@ Wildcard grants honor conditions, so you can scope them by time or attributes
 (e.g. public during a launch window). Revoke with
 `disallowAllMatching({ who: everyone("user"), was: "viewer", onWhat })`.
 
-> **0.5.0:** a wildcard assignment now also propagates through groups/roles —
+> Wildcard assignments propagate through groups and roles.
 > `assignRole(everyone("user"), role)` grants the role (and its capabilities) to
 > every subject of that type. Honored in `check()`, `explain()`, and
 > `listAccessibleObjects`.
@@ -438,11 +432,11 @@ Every segment of a context path must be an own property. A missing value denies 
 
 ## Pattern 11: Batch Checks for List Endpoints
 
-Avoid N+1 round trips when filtering a fetched list. `checkMany` answers many
-questions in one call.
+Use one `checkMany` to share reads for a bounded page. Compatible adapters can combine lookups for multiple IDs. A single API call may still issue multiple statements.
 
 ```typescript
-const docs = await db.documents.findMany({ take: 50 });
+// A stable, tenant-scoped page. Fetch only what the handler needs.
+const docs = await db.documents.findMany({ where: { tenantId }, orderBy: { id: "asc" }, take: 50 });
 
 const allowed = await authz.checkMany(
   docs.map((d) => ({
@@ -453,6 +447,7 @@ const allowed = await authz.checkMany(
 );
 
 const visible = docs.filter((_, i) => allowed[i]);
+// Return only visible rows. Advance pagination past the last candidate examined.
 ```
 
 `checkOrThrow` is the throwing counterpart of `check` for single guards:
@@ -492,7 +487,7 @@ const users = await authz.listSubjects({
 });
 ```
 
-Pass `context` if any relevant grants use attribute conditions. Note that in field-level schemas, `listSubjects`/`someoneCan`/`countSubjects` now correctly surface subjects reachable through `everyone(type)` grants/memberships to group-acting types (which `check()` always allowed, but lists previously omitted).
+Pass `context` for attribute conditions. In field-level schemas, `listSubjects`, `someoneCan` and `countSubjects` include subjects reachable through wildcard grants and group memberships.
 
 ---
 
@@ -528,8 +523,7 @@ Let **end users** define their own named roles (a permissions matrix: new
 roles/columns over a fixed set of actions/rows) without a schema change. Roles
 are pure tuples — `withRoleScaffold` adds a generic `role` type, a reserved
 `assignee` group relation, and one `cap_<action>` relation per *grantable*
-action, while preserving your schema's literal types. The engine is unchanged:
-checking is the ordinary `check()`.
+action, while preserving your schema's literal types. Use `check()` to evaluate access.
 
 ```typescript
 import {
@@ -541,7 +535,7 @@ import {
   InMemoryRoleCatalog,
 } from "polizy";
 
-// 1. Your base schema (note the existing `member` group relation)
+// 1. Define the base schema with a member group relation.
 const base = defineSchema({
   relations: {
     member: { type: "group" },
@@ -561,14 +555,14 @@ const schema = withRoleScaffold(base, {
 });
 
 // 3. The scaffold's `assignee` relation is auto-excluded from group inference,
-//    so `member` is still the inferred default — name it to be explicit.
+//    so naming member explicitly is optional.
 const authz = new AuthSystem({
   schema,
   storage: new InMemoryStorageAdapter(),
   defaultGroupRelation: "member",
 });
 
-// 4. Typed sugar over the existing write APIs; catalog keeps empty roles listable
+// 4. Create a registry with a catalog to list empty roles.
 const roles = new RoleRegistry(authz, schema, {
   catalog: new InMemoryRoleCatalog(),
 });
@@ -596,7 +590,7 @@ const matrix = await roles.permissionMatrix(tenant);
 //   roles: [{ name: "content-editor", label: "Content Editor",
 //             can: Set { "edit", "view" } }] }
 
-// Checking is UNCHANGED — no new verb:
+// Check access through the role.
 await authz.check({
   who: { type: "user", id: "alice" },
   canThey: "edit",
@@ -604,11 +598,7 @@ await authz.check({
 }); // true, via: user --assignee--> role --cap_edit--> resource
 ```
 
-**Roles vs. verbs (the honest boundary):** runtime roles are named bundles of
-**existing** actions — pure data, no schema change. A genuinely **new permission
-verb** with new semantics is still a schema change (true in polizy and every
-ReBAC system). The scaffold covers the common case: a permissions matrix with new
-columns/roles over fixed rows/permissions.
+Runtime roles bundle actions declared in the schema. Define each action's authorization rules in `actionToRelations`.
 
 See [references/RUNTIME-ROLES.md](references/RUNTIME-ROLES.md) for the full guide
 (catalogs, `RoleRef`/`roleRef`, `deleteRole` cascades, wildcard roles, per-tenant
@@ -616,7 +606,7 @@ divergence, Prisma `PolizyRole`, and the `nonSubjectTypes` interaction).
 
 ---
 
-## Pattern 14: Read-Your-Writes / Contextual Tuples
+## Pattern 15: Read-Your-Writes / Contextual Tuples
 
 Check permissions against temporary relationship tuples that act as if stored, allowing you to verify access (e.g. "read-your-writes" checks) before persisting tuples in the database.
 
@@ -632,7 +622,7 @@ const canView = await authz.check({
       object: { type: "document", id: "doc1" },
       // Contextual tuples are raw InputTuples, so constraints ride under `condition`
       condition: {
-        validUntil: new Date("2026-12-31T23:59:59Z")
+        validUntil: new Date(Date.now() + 3_600_000)
       }
     }
   ]
@@ -640,7 +630,7 @@ const canView = await authz.check({
 // => true (even if not in the database)
 ```
 
-Contextual tuples are raw `InputTuple`s, so time/attribute constraints must be defined under `condition`. Uniform read options supporting `contextualTuples` are accepted on `check`, `checkOrThrow`, `explain`, `listSubjects`, `listAccessibleObjects`, `someoneCan`, `countSubjects`, `countAccessibleObjects`, and `withReadScope` (scope-wide). `checkMany` supports `contextualTuples` only batch-wide (per-request not supported).
+Only accept trusted contextual tuples. They add grants to stored tuples and still require reading storage. Raw `InputTuple`s carry constraints under `condition`. Uniform read options supporting `contextualTuples` are accepted on `check`, `checkOrThrow`, `explain`, `listSubjects`, `listAccessibleObjects`, `someoneCan`, `countSubjects`, `countAccessibleObjects`, and `withReadScope` (scope-wide). `checkMany` supports `contextualTuples` only batch-wide (per-request not supported).
 
 ---
 
@@ -648,14 +638,14 @@ Contextual tuples are raw `InputTuple`s, so time/attribute constraints must be d
 
 | Mistake | Symptom | Fix |
 |---------|---------|-----|
-| Missing `member: { type: "group" }` | `addMember()` throws | Add group relation to schema |
-| Missing `parent: { type: "hierarchy" }` | `setParent()` throws | Add hierarchy relation to schema |
+| No group relation | `addMember()` throws | Add group relation to schema |
+| No hierarchy relation | `setParent()` throws | Add hierarchy relation to schema |
 | Missing `hierarchyPropagation` | Parent permissions don't flow | Add propagation config |
 | Relation not in `actionToRelations` | `check()` returns false | Add relation to action's array |
 | Checking wrong action | `check()` returns false | Verify action name matches schema |
-| Field id used but type not in `fieldLevelObjects` | Field check returns false (id treated literally) | Add the type to `fieldLevelObjects` |
-| Standing + temporary grant on same triple | Second `allow()` overwrites the first's condition | Use distinct relations (`viewer` vs `temp_viewer`) |
-| Omitting `as` with >1 group/hierarchy relation | `SchemaError` on member/parent write | Pass `as: "<relation>"` |
+| Field id used but type not in `fieldLevelObjects` | ID is literal with no base fallback | Add the type to `fieldLevelObjects` |
+| Standing + temporary grant on same triple | A second `allow()` with `when` replaces the entire condition | Use distinct relations (`viewer` vs `temp_viewer`) |
+| Omitting `as` with several eligible relations and no default | `SchemaError` on member/parent write | Pass `as: "<relation>"` |
 | Empty base/field in field id (e.g. `#salary`) | `SchemaError` on write | Use non-empty base AND field |
 
 ---

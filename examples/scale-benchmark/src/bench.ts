@@ -126,7 +126,7 @@ export async function runSuite(
       5,
     );
     return summarize(`batch ×${K} · readScope + preload`, samples, "batch", {
-      detail: "single up-front read pass",
+      detail: "full-table read and in-memory indexes",
       opsPerSec,
       resultSize: K,
     });
@@ -161,7 +161,7 @@ export async function runSuite(
       size = r.accessible.length;
     }, 5);
     return summarize("listAccessibleObjects · preload scope", s, "list", {
-      detail: "one up-front read pass — the recommended mode at scale",
+      detail: "full-table read and in-memory indexes",
       resultSize: size,
     });
   });
@@ -192,7 +192,7 @@ export async function runSuite(
       size = subs.length;
     }, 5);
     return summarize("listSubjects · preload scope", s, "list", {
-      detail: "one up-front read pass — the recommended mode at scale",
+      detail: "full-table read and in-memory indexes",
       resultSize: size,
     });
   });
