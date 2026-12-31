@@ -6,7 +6,12 @@ import {
   SchemaError,
 } from "./errors.ts";
 import type { StorageAdapter } from "./polizy.storage.ts";
-import { ReadCache, type Reader } from "./read-layer.ts";
+import {
+  type GrantRelations,
+  isBare,
+  ReadCache,
+  type Reader,
+} from "./read-layer.ts";
 import {
   fieldSeparator,
   groupRelations,
@@ -39,6 +44,33 @@ import type {
 } from "./types.ts";
 import { PUBLIC_ID } from "./types.ts";
 
+// Keep one frontier of independent reads in flight at a time. Promise.all by
+// itself would allocate a resolution stack for every item in a large listing.
+// Apply results in input order. Distinct identities can have identical type
+// and ID with different metadata, so stable sorting also needs stable discovery.
+async function readInOrder<T, R>(
+  items: readonly T[],
+  read: (item: T) => Promise<R>,
+  apply: (result: R, item: T) => void,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += 256) {
+    const window = items.slice(i, i + 256);
+    const results = await Promise.all(window.map(read));
+    results.forEach((result, j) => apply(result, window[j] as T));
+  }
+}
+
+async function mapWindows<T, R>(
+  items: readonly T[],
+  visit: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = [];
+  await readInOrder(items, visit, (value) => out.push(value));
+  return out;
+}
+
+const SIBLING_WINDOW = 128;
+
 const noopLogger: Logger = { warn: () => {}, error: () => {} };
 
 const cacheKey = (
@@ -48,23 +80,15 @@ const cacheKey = (
   o: { type: string; id: string },
 ): string => JSON.stringify([reader.identity(s), r, reader.identity(o)]);
 
-const objKey = (o: { type: string; id: string }): string => `${o.type}:${o.id}`;
-
-/** Order-independent serialization of a value, for fingerprinting `context`. */
-const stableStringify = (v: unknown): string => {
-  if (v === null || typeof v !== "object")
-    return JSON.stringify(v) ?? "undefined";
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  const obj = v as Record<string, unknown>;
-  return `{${Object.keys(obj)
-    .sort()
-    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
-    .join(",")}}`;
-};
-
-/** Fingerprint of a check's `context` (conditions depend on it). */
-const contextKey = (context?: Record<string, unknown>): string =>
-  context && Object.keys(context).length > 0 ? stableStringify(context) : "";
+// Preserve the public locale sort, breaking collation and delimiter ties
+// deterministically so independent I/O completion cannot reorder pages.
+function compareNodes(a: Subject, b: Subject): number {
+  const order = `${a.type}:${a.id}`.localeCompare(`${b.type}:${b.id}`);
+  if (order) return order;
+  if (a.type !== b.type) return a.type < b.type ? -1 : 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
 
 /** Internal per-`check` traversal state. */
 type ResolveState<Sub extends SubjectType, Obj extends ObjectType> = {
@@ -73,11 +97,9 @@ type ResolveState<Sub extends SubjectType, Obj extends ObjectType> = {
   visited: Set<string>;
   /** Memo of fully-resolved, cycle-independent results for this check. */
   resolved: Map<string, boolean>;
-  /** Context fingerprint, part of the cross-check negative-memo key. */
-  ctxKey: string;
   /**
    * Optional cross-operation memo of STABLE NEGATIVE subproblems (proven to
-   * have NO granting path), keyed `cacheKey@ctxKey`. Shared across the checks of
+   * have NO granting path), scoped to one context. Shared across the checks of
    * one operation so the same dead end isn't re-walked per check. ONLY stable
    * negatives are shared, and ONLY in `deny` mode: a negative proven by full
    * exploration is path-free at every depth, and in `deny` mode the engine
@@ -88,8 +110,8 @@ type ResolveState<Sub extends SubjectType, Obj extends ObjectType> = {
    */
   sharedNeg?: Set<string>;
   /**
-   * Optional cross-operation memo of STABLE POSITIVE subproblems, keyed
-   * `cacheKey@ctxKey` → the MINIMUM observed granting-path length `L` (hops from
+   * Within one listing and context, memoize STABLE POSITIVE subproblems
+   * by their minimum observed granting-path length `L` (hops from
    * the subproblem's frame to the leaf grant). Shared across the checks of one
    * operation (deny mode only, like {@link sharedNeg}) so the upward tail every
    * candidate/object reuses (`member → team → folder → grant`) isn't re-walked.
@@ -147,9 +169,9 @@ export type ReadOptions<S extends AuthSchema<any, any, any, any, any>> = {
    * - `"default"` reads live: consistent per broadened key via the read
    *   cache, but not guaranteed across keys, with no snapshot overhead.
    * - `"strong"` pins every read in the check to one point-in-time snapshot
-   *   for full cross-key consistency — when the storage adapter supports
-   *   snapshots (`withSnapshot`). Adapters without snapshot support fall back
-   *   to live reads. See the read-after-write notes in the docs.
+   *   when the adapter and isolation level support snapshots. Configure
+   *   RepeatableRead on a root PostgreSQL Prisma adapter. Without
+   *   `withSnapshot`, reads follow the supplied client or transaction.
    */
   consistency?: "default" | "strong";
   /**
@@ -162,11 +184,9 @@ export type ReadOptions<S extends AuthSchema<any, any, any, any, any>> = {
   contextualTuples?: InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[];
   /**
    * Fetch the whole tuple set up front, then resolve every check in memory.
-   * Worth it when the batch issues many reads over a large working set; skip
-   * it for small batches over a big store (the up-front read won't pay off). For
-   * list operations (`listSubjects` / `listAccessibleObjects`) over a large store,
-   * preload is the recommended mode — it replaces many per-candidate reads with
-   * one pass (equivalent to `withReadScope({ preload: true })`).
+   * Use only for a measured, bounded store where the operation needs most
+   * tuples. A tenant filter on an individual check does not scope preload.
+   * Prefer indexed range reads for large stores, including list operations.
    */
   preload?: boolean;
 };
@@ -230,7 +250,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   /** Object types that are never real subjects (e.g. the role scaffold's `role` type). */
   private readonly nonSubjectTypes: ReadonlySet<string>;
   /** relation name -> actions it grants (inverse of `actionToRelations`). */
-  private readonly relationToActions: ReadonlyMap<string, string[]>;
+  private readonly grantRelations: GrantRelations;
   /** parentAction -> child actions it propagates to (inverse of `hierarchyPropagation`). */
   private readonly inverseHierarchyPropagation: ReadonlyMap<string, string[]>;
   /** True when no object type uses field-level ids (enables the list fast paths). */
@@ -251,13 +271,13 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     /** Overrides the schema's field separator (defaults to the schema's, then "#"). */
     fieldSeparator?: string;
     /**
-     * Relation `addMember`/`removeMember` use when no `as` is given and the
-     * schema declares more than one `group` relation. Without it, an ambiguous
-     * call throws. Useful when a second group relation (e.g. the role scaffold's
-     * `assignee`) is added to a schema that previously had exactly one.
+     * Group relation for `addMember` and `removeMember` when `as` is omitted.
+     * Without a default, the engine infers a single eligible relation and
+     * throws on ambiguity. Inference excludes the role scaffold’s reserved
+     * assignee relation.
      */
     defaultGroupRelation?: TypedRelation<S>;
-    /** Like {@link defaultGroupRelation}, for `setParent`/`removeParent`. */
+    /** Like `defaultGroupRelation`, for `setParent`/`removeParent`. */
     defaultHierarchyRelation?: TypedRelation<S>;
     /**
      * Object types that must never surface as subjects in `listSubjects` (unless
@@ -345,7 +365,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         else relToActions.set(r, [action]);
       }
     }
-    this.relationToActions = relToActions;
+    this.grantRelations = {
+      names: [...relToActions.keys()],
+      lookup: relToActions,
+    };
 
     const inverseProp = new Map<string, string[]>();
     const prop = (this.schema.hierarchyPropagation ?? {}) as Record<
@@ -461,7 +484,6 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       depth: 0,
       visited: new Set(),
       resolved: new Map(),
-      ctxKey: contextKey(request.context),
       sharedNeg,
       sharedPos,
       reader,
@@ -478,9 +500,8 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
   /**
    * Run a read operation against a per-operation {@link Reader}. The reader
-   * fetches broad, deduplicated range reads (fetch-then-resolve) and, when the
-   * adapter supports it, all reads come from ONE point-in-time snapshot so a
-   * single operation sees a coherent view without locking writers.
+   * shares ranges across lookups. Strong mode requests one snapshot
+   * when the adapter supports it.
    */
   private async withReader<T>(
     fn: (
@@ -500,11 +521,11 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     } = options;
     const storage = this.storage;
     const run = async (
-      reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+      reader: ReadCache<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
     ) => {
       // Materialize the whole set once; subsequent point reads resolve in
       // memory off the cache's subject/object indexes (see ReadCache).
-      if (preload) await reader.findTuples({});
+      if (preload) await reader.preload();
       return fn(reader);
     };
     // "strong" pins every read in the operation to one point-in-time snapshot
@@ -514,10 +535,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // overhead on the hot path.
     if (consistency === "strong" && storage.withSnapshot) {
       return storage.withSnapshot((snap) =>
-        run(new ReadCache(snap, contextual)),
+        run(new ReadCache(snap, contextual, this.grantRelations)),
       );
     }
-    return run(new ReadCache(storage, contextual));
+    return run(new ReadCache(storage, contextual, this.grantRelations));
   }
 
   /** Stamp request-scoped tuples with a synthetic id so they read like stored ones. */
@@ -541,17 +562,16 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   }
 
   /**
-   * Answer several authorization questions at once. Each question is resolved
-   * with its own memo (questions may carry different `context`), but every
-   * question still benefits from within-question memoization.
-   *
-   * Note: per-request contextual tuples are intentionally not supported — one
-   * reader per batch.
+   * Resolve an ordered batch with one reader. Concurrent lookups for
+   * different IDs share range reads when the adapter offers findTuplesBatch.
+   * Each request keeps its own context and traversal budget. Contextual
+   * tuples, consistency and preload apply to the whole batch.
    */
   async checkMany(
     requests: CheckRequest<S>[],
     options?: ReadOptions<S>,
   ): Promise<boolean[]> {
+    if (!requests.length) return [];
     // One shared reader (and snapshot) across the batch: overlapping reads —
     // a subject's grants, a folder's hierarchy — are fetched once for all.
     return this.withReader((reader) => this.checkManyWith(requests, reader), {
@@ -568,10 +588,17 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   ): Promise<boolean[]> {
     // Each request keeps its own decision memo (a check is depth-sensitive), but
     // they may share proven dead ends (stable negatives) in deny mode.
-    const sharedNeg = this.negMemo();
-    return Promise.all(
-      requests.map((r) => this.resolveCheck(r, reader, sharedNeg)),
-    );
+    // A JSON fingerprint is lossy (e.g. NaN and null) and serializing a
+    // large context per row is expensive. Scope decisions by reference.
+    const negatives = new Map<CheckRequest<S>["context"], Set<string>>();
+    return mapWindows(requests, (r) => {
+      let memo = negatives.get(r.context);
+      if (!memo && this.maxDepthBehavior === "deny") {
+        memo = new Set();
+        negatives.set(r.context, memo);
+      }
+      return this.resolveCheck(r, reader, memo);
+    });
   }
 
   /**
@@ -631,8 +658,9 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
   /**
    * Reverse expansion: list the subjects that can perform `canThey` on `onWhat`.
-   * Candidates are gathered from direct holders, group members (transitively),
-   * and the object's hierarchy ancestors, then each is confirmed with `check`.
+   * Expands valid holders and memberships by depth. Field-level schemas
+   * additionally confirm candidates with forward checks. Pagination follows
+   * authorization and sorting.
    */
   async listSubjects(
     args: {
@@ -723,7 +751,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   ): Promise<number> {
     // counts are over the unpaginated set, so pagination keys are stripped defensively.
     const { limit: _limit, offset: _offset, ...rest } = args;
-    return (await this.listSubjectsWith(rest, reader)).length;
+    const subjects = this.fieldFree
+      ? await this.reverseExpandSubjects(rest, reader)
+      : await this.listSubjectsViaForwardConfirm(rest, reader);
+    return subjects.length;
   }
 
   /**
@@ -750,8 +781,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
   ): Promise<number> {
     // counts are over the unpaginated set, so pagination keys are stripped defensively.
     const { limit: _limit, offset: _offset, ...rest } = args;
-    return (await this.listAccessibleObjectsWith(rest, reader)).accessible
-      .length;
+    return (await this.resolveAccessibleObjects(rest, reader)).length;
   }
 
   /**
@@ -783,11 +813,12 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }
     const offset = args.offset ?? 0;
     const limit = args.limit ?? Number.POSITIVE_INFINITY;
+    result.sort(compareNodes);
     return result.slice(offset, offset + limit);
   }
 
   /**
-   * Reverse expansion (deny mode). Compute the authorized subject set directly,
+   * Reverse expansion (both depth modes). Compute the authorized subject set directly,
    * with no per-candidate forward check:
    *  1. walk the hierarchy UP from `onWhat`, building `(object, action)` frames
    *     with their hierarchy depth `h` (mirroring `resolveAccess` step 3:
@@ -819,6 +850,17 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const earlyExit = opts?.earlyExit ?? false;
     const qualifies = (c: { type: string; id: string }) =>
       ofType ? c.type === ofType : !this.nonSubjectTypes.has(c.type);
+    // A direct qualifying holder settles existence before the ancestor
+    // walk. On a miss the same range is available to the expansion below.
+    if (earlyExit) {
+      for (const relation of this.schema.actionToRelations[canThey] ?? []) {
+        const holders = await reader.findTuples({ object: onWhat, relation });
+        const hit = holders.find(
+          (t) => qualifies(t.subject) && isConditionValid(t.condition, context),
+        );
+        if (hit) return [hit.subject as TypedSubject<S>];
+      }
+    }
     // Set when an edge would extend the relevant subgraph past the cap — i.e.
     // the result may be incomplete. In `throw` mode this raises at the end.
     let truncated = false;
@@ -838,22 +880,20 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       reader,
     );
     truncated = ancestors.truncated;
-    for (const { obj, act, h } of ancestors.frames) {
-      const requiredRelations = this.schema.actionToRelations[act];
-      if (!requiredRelations || requiredRelations.length === 0) continue;
-      const targets = this.targetIdentifiers(obj);
-      for (const target of targets) {
-        for (const relation of requiredRelations) {
-          const holders = await reader.findTuples({
-            object: target as AnyObject<SchemaObjectTypes<S>>,
-            relation: relation as string,
-          });
-          for (const t of holders) {
-            if (isConditionValid(t.condition, context)) addRoot(t.subject, h);
-          }
+    await readInOrder(
+      ancestors.frames,
+      ({ obj, act }) =>
+        this.readEdges(
+          reader,
+          { object: obj as TypedObject<S> },
+          this.schema.actionToRelations[act] ?? [],
+        ),
+      (holders, { h }) => {
+        for (const t of holders) {
+          if (isConditionValid(t.condition, context)) addRoot(t.subject, h);
         }
-      }
-    }
+      },
+    );
 
     // --- Phase 3: reverse-membership BFS by combined depth (bucket queue). ---
     const authorized = new Map<string, Node>();
@@ -874,42 +914,28 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     for (const { subject, depth } of roots.values()) consider(subject, depth);
 
     for (let d = 0; d <= cap; d++) {
+      const expand: Node[] = [];
       for (const principal of buckets[d] ?? []) {
         const k = reader.identity(principal);
-        if (depthOf.get(k) !== d) continue; // superseded by a shorter path
-        if (authorized.has(k)) continue;
+        if (depthOf.get(k) !== d || authorized.has(k)) continue;
         authorized.set(k, principal);
         if (earlyExit && qualifies(principal)) {
           return [principal] as Subject<SchemaSubjectTypes<S>>[];
         }
-        // At d === cap, members would land at cap+1; `consider` records that as
-        // truncation rather than adding them, so the throw-mode signal fires.
-        if (principal.id === PUBLIC_ID) {
-          // A wildcard `{type, "*"}` authorizes EVERY concrete subject of that
-          // type, so every concrete group of that type is authorized too — and
-          // `check` honors the wildcard for any such group. Expand the members
-          // of ALL groups of this type (one relation scan, only when a wildcard
-          // of a group-acting type is in play).
-          for (const groupRelation of this.groupRels) {
-            const all = await reader.findTuples({ relation: groupRelation });
-            for (const t of all) {
-              if (t.object.type !== principal.type) continue;
-              if (!isConditionValid(t.condition, context)) continue;
-              consider(t.subject, d + 1);
-            }
-          }
-        } else {
-          for (const groupRelation of this.groupRels) {
-            const members = await reader.findTuples({
-              object: principal as AnyObject<SchemaObjectTypes<S>>,
-              relation: groupRelation,
-            });
+        if (d < cap || this.maxDepthBehavior === "throw")
+          expand.push(principal);
+      }
+      if (this.groupRels.length && expand.length) {
+        await readInOrder(
+          expand,
+          (principal) => this.readMembers(principal, reader),
+          (members) => {
             for (const t of members) {
-              if (!isConditionValid(t.condition, context)) continue;
-              consider(t.subject, d + 1);
+              if (isConditionValid(t.condition, context))
+                consider(t.subject, d + 1);
             }
-          }
-        }
+          },
+        );
       }
     }
 
@@ -926,15 +952,14 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       );
     }
 
-    // --- Phase 4: filter + sort (identical to the forward-confirm path). ---
+    // --- Phase 4: filter (sorting is only needed for list results). ---
     const out = [...authorized.values()].filter(qualifies) as Subject<
       SchemaSubjectTypes<S>
     >[];
-    out.sort((a, b) => objKey(a).localeCompare(objKey(b)));
     return out;
   }
 
-  /** `listSubjects` via gather-then-forward-confirm (throw-mode fallback). */
+  /** `listSubjects` via gather-then-forward-confirm (field-level fallback). */
   private async listSubjectsViaForwardConfirm(
     args: {
       canThey: TypedAction<S>;
@@ -972,19 +997,33 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         objectsToInspect.set(reader.identity(target), target);
     }
 
-    for (const obj of objectsToInspect.values()) {
-      const holders = await reader.findTuples({
-        object: obj as AnyObject<SchemaObjectTypes<S>>,
-      });
-      for (const tuple of holders) {
-        addCandidate(tuple.subject);
-        await this.collectGroupMembers(
-          tuple.subject,
-          addCandidate,
-          new Map(),
-          0,
-          reader,
+    await readInOrder(
+      [...objectsToInspect.values()],
+      (obj) => reader.findTuples({ object: obj as TypedObject<S> }),
+      (holders) => {
+        for (const tuple of holders) addCandidate(tuple.subject);
+      },
+    );
+
+    // Expand all roots together. BFS gives each member the shortest path,
+    // including when a diamond shares a long suffix. The forward checks below
+    // still own condition evaluation, field semantics and depth errors.
+    if (this.groupRels.length) {
+      let frontier = [...candidates.values()];
+      for (let d = 0; d <= this.defaultCheckDepth && frontier.length; d++) {
+        const next: typeof frontier = [];
+        await readInOrder(
+          frontier,
+          (principal) => this.readMembers(principal, reader),
+          (members) => {
+            for (const t of members) {
+              if (candidates.has(reader.identity(t.subject))) continue;
+              addCandidate(t.subject);
+              next.push(t.subject as Subject<SchemaSubjectTypes<S>>);
+            }
+          },
         );
+        frontier = next;
       }
     }
 
@@ -1000,39 +1039,68 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     // Candidates share the upward confirm tail (member → team → folder → grant);
     // a shared positive memo collapses it instead of re-walking it per candidate.
     const sharedPos = this.posMemo();
-    const decisions = await Promise.all(
-      toCheck.map((candidate) =>
-        this.resolveCheck(
-          { who: candidate, canThey, onWhat, context },
-          reader,
-          sharedNeg,
-          sharedPos,
-        ),
+    const decisions = await mapWindows(toCheck, (candidate) =>
+      this.resolveCheck(
+        { who: candidate, canThey, onWhat, context },
+        reader,
+        sharedNeg,
+        sharedPos,
       ),
     );
-    const confirmed = toCheck.filter((_, i) => decisions[i]);
-    confirmed.sort((a, b) => objKey(a).localeCompare(objKey(b)));
-    return confirmed;
+    return toCheck.filter((_, i) => decisions[i]);
   }
 
+  /**
+   * List raw stored relationships in adapter order. Multiple distinct relations
+   * match any of them, then paginate in memory. A bare endpoint and relation
+   * set can use one batch lookup. Single relations pass pagination to storage.
+   */
   async listTuples(
     filter: Partial<
-      Omit<InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>, "id"> & {
-        relation: TypedRelation<S>;
+      Omit<
+        InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+        "relation"
+      > & {
+        relation: TypedRelation<S> | readonly TypedRelation<S>[];
       }
     >,
     options?: { limit?: number; offset?: number },
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[]> {
-    const results = await this.storage.findTuples(
-      filter as Partial<
-        InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>
-      >,
-      options,
-    );
-    return results as StoredTuple<
-      SchemaSubjectTypes<S>,
-      SchemaObjectTypes<S>
-    >[];
+    type Filter = Partial<
+      InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>
+    >;
+    if (options?.limit === 0) return [];
+    if (!Array.isArray(filter.relation))
+      return this.storage.findTuples(filter as Filter, options);
+    const { relation, ...single } = filter;
+    if (!relation.length) return [];
+    const endpoint = single.subject ?? single.object;
+    const relations = new Set<string>(relation);
+    // Keep single-relation filters in storage on every adapter.
+    if (relations.size === 1)
+      return this.storage.findTuples(
+        { ...single, relation: relation[0] },
+        options,
+      );
+    const rows =
+      endpoint &&
+      isBare(endpoint) &&
+      !(single.subject && single.object) &&
+      single.condition === undefined &&
+      this.storage.findTuplesBatch
+        ? await this.storage.findTuplesBatch({
+            by: single.subject ? "subject" : "object",
+            type: endpoint.type,
+            ids: [endpoint.id],
+            relations: [...relations],
+          })
+        : (await this.storage.findTuples(single)).filter((t) =>
+            relations.has(t.relation),
+          );
+    const offset = options?.offset ?? 0;
+    return options
+      ? rows.slice(offset, offset + (options.limit ?? Number.POSITIVE_INFINITY))
+      : rows;
   }
 
   async listAccessibleObjects(
@@ -1063,17 +1131,108 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     args: ListAccessibleObjectsArgs<S> & { limit?: number; offset?: number },
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
   ): Promise<ListAccessibleObjectsResult<S>> {
-    // Single-pass derivation handles both modes (it throws on depth-cap
-    // truncation in `throw` mode). Field-level schemas use the verify path,
-    // which handles base/field expansion.
-    if (this.fieldFree) {
-      return this.deriveAccessibleObjects(args, reader);
+    const result = await this.resolveAccessibleObjects(args, reader);
+    result.sort((a, b) => compareNodes(a.object, b.object));
+    const offset = args.offset ?? 0;
+    const accessible = result.slice(
+      offset,
+      offset + (args.limit ?? Number.POSITIVE_INFINITY),
+    );
+    // Parent links are display metadata. Preserve relation order and the
+    // first valid stored link, but hydrate only objects returned to the caller.
+    if (this.hierRels.length) {
+      await mapWindows(accessible, async (entry) => {
+        for (const relation of this.hierRels) {
+          const links = await reader.findTuples({
+            subject: entry.object,
+            relation,
+          });
+          const valid = links.find((t) =>
+            isConditionValid(t.condition, args.context),
+          );
+          if (valid) {
+            entry.parent = valid.object;
+            break;
+          }
+        }
+      });
     }
-    return this.listAccessibleObjectsViaVerify(args, reader);
+    return { accessible };
+  }
+
+  private resolveAccessibleObjects(
+    args: ListAccessibleObjectsArgs<S>,
+    reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+  ): Promise<AccessibleObject<S>[]> {
+    return this.fieldFree
+      ? this.deriveAccessibleObjects(args, reader)
+      : this.listAccessibleObjectsViaVerify(args, reader);
   }
 
   /**
-   * Single-pass derivation (deny mode, no field-level objects). Compute each
+   * Visit each principal at its shortest membership distance, sharing the
+   * subject read between membership discovery and grant enumeration. Every
+   * reached type activates its wildcard once, even for nested groups.
+   */
+  private async visitGrants(
+    args: ListAccessibleObjectsArgs<S>,
+    reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+    visit: (
+      tuple: StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+      depth: number,
+    ) => void,
+  ) {
+    const cap = this.defaultCheckDepth;
+    const requested = args.maxDepth ?? cap;
+    // The field-aware path gathers a superset and relies on forward checks to
+    // signal truncation. Direct derivation must enforce the total cap here.
+    const maxDepth = this.fieldFree
+      ? Math.floor(Math.min(requested, cap))
+      : requested;
+    const wildcardMemberships = new Set<string>();
+    const seen = new Set<string>();
+    type Principal = TupleSubject<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>;
+    let frontier: Principal[] = [];
+    const add = (p: Principal) => {
+      const k = reader.identity(p);
+      if (seen.has(k)) return;
+      seen.add(k);
+      frontier.push(p);
+    };
+    const activate = (p: Principal) => {
+      add(p);
+      if (p.id !== PUBLIC_ID) add({ type: p.type, id: PUBLIC_ID } as Principal);
+    };
+    if (this.fieldFree && !(maxDepth >= 0)) return false;
+    activate(args.who);
+    let truncated = false;
+    for (let depth = 0; frontier.length; depth++) {
+      const current = frontier;
+      frontier = [];
+      await readInOrder(
+        current,
+        (subject) => reader.findTuples({ subject }),
+        (tuples, subject) => {
+          // A wildcard expanded earlier also applies to a later principal
+          // sitting at the cap. Its next hop must still signal truncation.
+          if (depth === cap && wildcardMemberships.has(subject.type))
+            truncated = true;
+          for (const tuple of tuples) {
+            if (!isConditionValid(tuple.condition, args.context)) continue;
+            visit(tuple, depth);
+            if (!this.groupRels.includes(tuple.relation)) continue;
+            if (subject.id === PUBLIC_ID) wildcardMemberships.add(subject.type);
+            if (depth < maxDepth) activate(tuple.object);
+            else if (depth >= cap) truncated = true;
+          }
+        },
+      );
+    }
+    return truncated;
+  }
+
+  /**
+   * Single-pass derivation (no field-level objects). Compute each
    * accessible object's action set in one forward sweep instead of a
    * per-(object × action) `check`:
    *  1. subject closure — `who`, its `everyone(who.type)` wildcard, and the
@@ -1081,89 +1240,20 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
    *     min group-depth `gd`. Reaching a concrete group of type T also activates
    *     `everyone(T)` at the same depth (the wildcard a group matches);
    *  2. seed — each closure principal's direct grants give object `o` relation
-   *     `r` at depth `gd`, so `o` gains every action in `relationToActions[r]`;
+   *     `r` at depth `gd`, so `o` gains every action in `grantRelations.lookup.get(r)`;
    *  3. propagate DOWN the hierarchy via the inverse of `hierarchyPropagation`,
    *     each hop +1, keeping the MIN total depth per (object, action);
    * an object grants an action iff that min depth `<= defaultCheckDepth`.
    * Conditions are evaluated at every read against `context`.
    */
   private async deriveAccessibleObjects(
-    args: ListAccessibleObjectsArgs<S> & { limit?: number; offset?: number },
+    args: ListAccessibleObjectsArgs<S>,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-  ): Promise<ListAccessibleObjectsResult<S>> {
-    const {
-      who,
-      ofType,
-      canThey: specificActionFilter,
-      context,
-      maxDepth: argsMaxDepth,
-    } = args;
+  ): Promise<AccessibleObject<S>[]> {
+    const { who, ofType, canThey: specificActionFilter, context } = args;
     const cap = this.defaultCheckDepth;
-    const maxDepth = argsMaxDepth ?? cap;
-    // Set when an edge would extend the relevant subgraph past the cap; raises
-    // in `throw` mode at the end (a `maxDepth` arg below the cap is a requested
-    // bound, not truncation, so only depths beyond the cap count).
     let truncated = false;
     type Node = { type: string; id: string };
-
-    // --- Phase A: subject closure (concrete principals + `everyone(type)`). ---
-    const closure = new Map<string, { principal: Node; gd: number }>();
-    const cDepth = new Map<string, number>();
-    const cBuckets: Node[][] = Array.from({ length: maxDepth + 1 }, () => []);
-    const addPrincipal = (p: Node, gd: number) => {
-      if (gd > maxDepth) {
-        if (gd > cap) truncated = true;
-        return;
-      }
-      const k = reader.identity(p);
-      const prev = cDepth.get(k);
-      if (prev === undefined || gd < prev) {
-        cDepth.set(k, gd);
-        cBuckets[gd]?.push(p);
-      }
-    };
-    addPrincipal(who, 0);
-    if (who.id !== PUBLIC_ID)
-      addPrincipal({ type: who.type, id: PUBLIC_ID }, 0);
-    for (let gd = 0; gd <= maxDepth; gd++) {
-      for (const p of cBuckets[gd] ?? []) {
-        const k = reader.identity(p);
-        if (cDepth.get(k) !== gd) continue;
-        if (closure.has(k)) continue;
-        closure.set(k, { principal: p, gd });
-        // At gd === maxDepth, members land at maxDepth+1; `addPrincipal` records
-        // that as truncation (when past the cap) rather than adding them.
-        for (const groupRelation of this.groupRels) {
-          // `p`'s memberships, plus the wildcard memberships of `p`'s type
-          // (everyone(p.type) is a member of g => p is too).
-          const direct = await reader.findTuples({
-            subject: p as TupleSubject<
-              SchemaSubjectTypes<S>,
-              SchemaObjectTypes<S>
-            >,
-            relation: groupRelation,
-          });
-          const wild =
-            p.id === PUBLIC_ID
-              ? []
-              : await reader.findTuples({
-                  subject: { type: p.type, id: PUBLIC_ID } as TupleSubject<
-                    SchemaSubjectTypes<S>,
-                    SchemaObjectTypes<S>
-                  >,
-                  relation: groupRelation,
-                });
-          for (const t of [...direct, ...wild]) {
-            if (!isConditionValid(t.condition, context)) continue;
-            const g = t.object;
-            addPrincipal(g, gd + 1);
-            // reaching group g (type T) also activates everyone(T) at gd+1.
-            if (g.id !== PUBLIC_ID)
-              addPrincipal({ type: g.type, id: PUBLIC_ID }, gd + 1);
-          }
-        }
-      }
-    }
 
     // --- Phases B+C: seed object/action depths from grants, then propagate. ---
     // objActionDepth: objKey -> (action -> min total depth gd + hierarchy hops).
@@ -1192,43 +1282,50 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       }
     };
 
-    for (const { principal, gd } of closure.values()) {
-      if (gd > cap) continue;
-      for (const tuple of await reader.findTuples({
-        subject: principal as TupleSubject<
-          SchemaSubjectTypes<S>,
-          SchemaObjectTypes<S>
-        >,
-      })) {
-        if (!isConditionValid(tuple.condition, context)) continue;
-        const actions = this.relationToActions.get(tuple.relation);
-        if (!actions) continue;
-        for (const a of actions) record(tuple.object, a, gd);
-      }
-    }
+    const groupTruncated = await this.visitGrants(args, reader, (tuple, gd) => {
+      if (gd > cap) return;
+      const actions = this.grantRelations.lookup.get(tuple.relation);
+      if (actions)
+        for (const action of actions) record(tuple.object, action, gd);
+    });
+    truncated ||= groupTruncated;
 
     // Propagate down the hierarchy in non-decreasing total depth.
     for (let d = 0; d <= cap; d++) {
+      if (
+        !this.hierRels.length ||
+        (d === cap && this.maxDepthBehavior === "deny")
+      )
+        break;
+      // Expand each parent once per depth, even if it grants many actions.
+      const propagate = new Map<string, Set<string>>();
       for (const { objKey: ok, action } of propBuckets[d] ?? []) {
-        const m = objActionDepth.get(ok);
-        if (!m || m.get(action) !== d) continue; // superseded by a shorter path
-        // At d === cap, children land at cap+1; `record` flags that as
-        // truncation rather than adding them.
+        if (objActionDepth.get(ok)?.get(action) !== d) continue;
         const childActions = this.inverseHierarchyPropagation.get(action);
-        if (!childActions || childActions.length === 0) continue;
-        const parent = objNode.get(ok);
-        if (!parent) continue;
-        for (const hierRel of this.hierRels) {
-          const childLinks = await reader.findTuples({
-            relation: hierRel,
-            object: parent as AnyObject<SchemaObjectTypes<S>>,
-          });
-          for (const link of childLinks) {
-            if (!isConditionValid(link.condition, context)) continue;
-            for (const a2 of childActions) record(link.subject, a2, d + 1);
-          }
+        if (!childActions?.length) continue;
+        let actions = propagate.get(ok);
+        if (!actions) {
+          actions = new Set();
+          propagate.set(ok, actions);
         }
+        for (const child of childActions) actions.add(child);
       }
+      if (!propagate.size) continue;
+      await readInOrder(
+        [...propagate],
+        ([ok]) =>
+          this.readEdges(
+            reader,
+            { object: objNode.get(ok) as TypedObject<S> },
+            this.hierRels,
+          ),
+        (links, [, actions]) => {
+          for (const link of links) {
+            if (!isConditionValid(link.condition, context)) continue;
+            for (const child of actions) record(link.subject, child, d + 1);
+          }
+        },
+      );
     }
 
     // In `throw` mode, a reachable subgraph deeper than the cap means the result
@@ -1267,178 +1364,66 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       });
     }
 
-    // Parent field, reachable-set only (matches the verify path).
-    await Promise.all(
-      accessible.map(async (entry) => {
-        for (const hierRel of this.hierRels) {
-          const links = await reader.findTuples({
-            subject: entry.object as TupleSubject<
-              SchemaSubjectTypes<S>,
-              SchemaObjectTypes<S>
-            >,
-            relation: hierRel,
-          });
-          const valid = links.find((l) =>
-            isConditionValid(l.condition, context),
-          );
-          if (valid) {
-            entry.parent = valid.object as TypedObject<S>;
-            break;
-          }
-        }
-      }),
-    );
-
-    accessible.sort((a, b) => objKey(a.object).localeCompare(objKey(b.object)));
-    const offset = args.offset ?? 0;
-    const limit = args.limit ?? Number.POSITIVE_INFINITY;
-    return { accessible: accessible.slice(offset, offset + limit) };
+    return accessible;
   }
 
-  /** `listAccessibleObjects` via gather-then-verify (throw mode / field-level). */
+  /** `listAccessibleObjects` via gather-then-verify (field-level). */
   private async listAccessibleObjectsViaVerify(
-    args: ListAccessibleObjectsArgs<S> & { limit?: number; offset?: number },
+    args: ListAccessibleObjectsArgs<S>,
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-  ): Promise<ListAccessibleObjectsResult<S>> {
-    const {
-      who,
-      ofType,
-      canThey: specificActionFilter,
-      context,
-      maxDepth: argsMaxDepth,
-    } = args;
-    const maxDepth = argsMaxDepth ?? this.defaultCheckDepth;
-
+  ): Promise<AccessibleObject<S>[]> {
+    const { who, ofType, canThey: specificActionFilter, context } = args;
     const potential = new Map<string, TypedObject<S>>();
-    const addPotential = (obj: { type: string; id: string }) => {
-      potential.set(reader.identity(obj), obj as TypedObject<S>);
-      const base = this.baseObject(obj);
-      if (base) potential.set(reader.identity(base), base as TypedObject<S>);
+    let frontier: TypedObject<S>[] = [];
+    const add = (obj: { type: string; id: string }) => {
+      const k = reader.identity(obj);
+      if (potential.has(k)) return;
+      potential.set(k, obj as TypedObject<S>);
+      frontier.push(obj as TypedObject<S>);
     };
+    const addPotential = (obj: { type: string; id: string }) => {
+      add(obj);
+      const base = this.baseObject(obj);
+      if (base) add(base);
+    };
+    await this.visitGrants(args, reader, (tuple) => addPotential(tuple.object));
 
-    // 1. Objects the subject has a direct relationship to — including wildcard
-    //    (`everyone(type)`) direct grants, which `check` honors for any concrete
-    //    subject of that type but which a `{subject: who}` read alone would miss.
-    for (const tuple of await reader.findTuples({ subject: who })) {
-      if (isConditionValid(tuple.condition, context))
-        addPotential(tuple.object);
-    }
-    if (who.id !== PUBLIC_ID) {
-      for (const tuple of await reader.findTuples({
-        subject: { type: who.type, id: PUBLIC_ID } as TupleSubject<
-          SchemaSubjectTypes<S>,
-          SchemaObjectTypes<S>
-        >,
-      })) {
-        if (isConditionValid(tuple.condition, context))
-          addPotential(tuple.object);
-      }
-    }
-
-    // 2. Objects reachable via the subject's groups (transitively).
-    const groups = await this.findGroupsRecursive(
-      who,
-      maxDepth,
-      new Set(),
-      reader,
-      context,
-    );
-    for (const group of groups) {
-      for (const tuple of await reader.findTuples({
-        subject: group as TupleSubject<
-          SchemaSubjectTypes<S>,
-          SchemaObjectTypes<S>
-        >,
-      })) {
-        if (isConditionValid(tuple.condition, context))
-          addPotential(tuple.object);
-      }
-    }
-
-    // 2b. Wildcard grants to a group-acting type: if `who` belongs to a group of
-    //     type T, and `everyone(T)` is granted something, `check` honors that for
-    //     `who` (the concrete group matches the wildcard) — so gather those too.
-    const wildcardTypes = new Set<string>(groups.map((g) => g.type));
-    wildcardTypes.delete(who.type); // who.type already gathered in step 1
-    for (const t of wildcardTypes) {
-      for (const tuple of await reader.findTuples({
-        subject: { type: t, id: PUBLIC_ID } as TupleSubject<
-          SchemaSubjectTypes<S>,
-          SchemaObjectTypes<S>
-        >,
-      })) {
-        if (isConditionValid(tuple.condition, context))
-          addPotential(tuple.object);
-      }
-    }
-
-    // 3. Descend the hierarchy from accessible objects to their descendants.
-    //    Each descendant is verified with check() below, so an over-inclusive
-    //    candidate set is harmless. No full-table scan is performed.
-    // Iterating a Map also visits new keys appended during the traversal.
-    // Every distinct candidate (including a newly discovered base) runs once.
+    // A point lookup on p cannot see a child linked to p#field. Index those
+    // links once on first need. The shared relation range then covers exact
+    // parent and child queries too.
     let fieldChildren: Map<string, TypedObject<S>[]> | undefined;
-    for (const parent of potential.values()) {
-      if (isFieldType(this.schema, parent.type)) {
-        // A point lookup on p cannot see a child linked to p#field. There
-        // is no field prefix filter, so index those links once per operation.
-        if (!fieldChildren) {
-          fieldChildren = new Map();
-          for (const relation of this.hierRels) {
-            for (const link of await reader.findTuples({ relation })) {
-              const base = this.baseObject(link.object);
-              if (!base || !isConditionValid(link.condition, context)) continue;
-              const key = reader.identity(base);
-              const children = fieldChildren.get(key) ?? [];
-              children.push(link.subject as TypedObject<S>);
-              fieldChildren.set(key, children);
-            }
+    while (frontier.length && this.hierRels.length) {
+      const current = frontier;
+      frontier = [];
+      if (
+        !fieldChildren &&
+        current.some((o) => isFieldType(this.schema, o.type))
+      ) {
+        fieldChildren = new Map();
+        for (const relation of this.hierRels) {
+          for (const link of await reader.findTuples({ relation })) {
+            const base = this.baseObject(link.object);
+            if (!base || !isConditionValid(link.condition, context)) continue;
+            const key = reader.identity(base);
+            const children = fieldChildren.get(key) ?? [];
+            children.push(link.subject as TypedObject<S>);
+            fieldChildren.set(key, children);
           }
         }
-        for (const child of fieldChildren.get(reader.identity(parent)) ?? [])
-          addPotential(child);
       }
-      for (const hierRel of this.hierRels) {
-        const childLinks = await reader.findTuples({
-          relation: hierRel,
-          object: parent as AnyObject<SchemaObjectTypes<S>>,
-        });
-        for (const link of childLinks) {
-          if (!isConditionValid(link.condition, context)) continue;
-          addPotential(link.subject);
-        }
-      }
+      await readInOrder(
+        current,
+        (object) => this.readEdges(reader, { object }, this.hierRels),
+        (links, object) => {
+          for (const child of fieldChildren?.get(reader.identity(object)) ?? [])
+            addPotential(child);
+          for (const link of links) {
+            if (isConditionValid(link.condition, context))
+              addPotential(link.subject);
+          }
+        },
+      );
     }
-
-    // Map each accessible object to its (first) parent, for the result's
-    // `parent` field — built from the reachable set only (each object's own
-    // parent links), not a full per-hierarchy-relation table scan. Declared
-    // relation order with first valid link winning preserves the previous
-    // selection.
-    const childToParentMap = new Map<string, TypedObject<S>>();
-    await Promise.all(
-      Array.from(potential.values()).map(async (obj) => {
-        for (const hierRel of this.hierRels) {
-          const links = await reader.findTuples({
-            subject: obj as TupleSubject<
-              SchemaSubjectTypes<S>,
-              SchemaObjectTypes<S>
-            >,
-            relation: hierRel,
-          });
-          const valid = links.find((l) =>
-            isConditionValid(l.condition, context),
-          );
-          if (valid) {
-            childToParentMap.set(
-              reader.identity(obj),
-              valid.object as TypedObject<S>,
-            );
-            break;
-          }
-        }
-      }),
-    );
 
     const allActions = Object.keys(
       this.schema.actionToRelations,
@@ -1452,39 +1437,32 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const sharedNeg = this.negMemo();
     const sharedPos = this.posMemo();
     const accessible: AccessibleObject<S>[] = [];
-    await Promise.all(
-      Array.from(potential.values())
-        .filter((obj) => obj.type === ofType)
-        .map(async (obj) => {
-          const allowed: TypedAction<S>[] = [];
-          for (const action of allActions) {
-            if (
-              await this.resolveCheck(
-                { who, canThey: action, onWhat: obj, context },
-                reader,
-                sharedNeg,
-                sharedPos,
-              )
-            ) {
-              allowed.push(action);
-            }
+    await readInOrder(
+      Array.from(potential.values()).filter((obj) => obj.type === ofType),
+      async (obj) => {
+        const allowed: TypedAction<S>[] = [];
+        for (const action of allActions) {
+          if (
+            await this.resolveCheck(
+              { who, canThey: action, onWhat: obj, context },
+              reader,
+              sharedNeg,
+              sharedPos,
+            )
+          ) {
+            allowed.push(action);
           }
-          if (allowed.length === 0) return;
-          if (specificActionFilter && !allowed.includes(specificActionFilter))
-            return;
-          accessible.push({
-            object: obj,
-            actions: allowed,
-            parent: childToParentMap.get(reader.identity(obj)),
-          });
-        }),
+        }
+        if (allowed.length === 0) return;
+        if (specificActionFilter && !allowed.includes(specificActionFilter))
+          return;
+        return { object: obj, actions: allowed, parent: undefined };
+      },
+      (entry) => {
+        if (entry) accessible.push(entry);
+      },
     );
-
-    accessible.sort((a, b) => objKey(a.object).localeCompare(objKey(b.object)));
-
-    const offset = args.offset ?? 0;
-    const limit = args.limit ?? Number.POSITIVE_INFINITY;
-    return { accessible: accessible.slice(offset, offset + limit) };
+    return accessible;
   }
 
   // ---------------------------------------------------------------------------
@@ -1542,6 +1520,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       when?: Condition;
     }>,
   ): Promise<StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[]> {
+    if (!grants.length) return [];
     for (const g of grants) {
       if (!Object.hasOwn(this.schema.relations, g.toBe)) {
         throw new SchemaError(
@@ -1662,6 +1641,71 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     });
   }
 
+  /** Request the concrete and wildcard memberships together, concrete first. */
+  private async memberships(
+    who: { type: string; id: string },
+    relation: string,
+    reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+  ) {
+    type Principal = TupleSubject<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>;
+    const direct = reader.findTuples({ subject: who as Principal, relation });
+    if (who.id === PUBLIC_ID) return direct;
+    const [members, wild] = await Promise.all([
+      direct,
+      reader.findTuples({
+        subject: { type: who.type, id: PUBLIC_ID } as Principal,
+        relation,
+      }),
+    ]);
+    return wild.length ? members.concat(wild) : members;
+  }
+
+  // Keep depth-first decision and explanation order. Once the first branch
+  // fails, warm the next bounded group of sibling ranges, without walking
+  // speculative subtrees or sharing visited sets. Only warm batch readers.
+  private async warmSiblings(
+    reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
+    links: StoredTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>[],
+    index: number,
+    depth: number,
+    context: Record<string, unknown> | undefined,
+    parentActions?: readonly string[],
+  ) {
+    if (
+      !reader.warm ||
+      depth >= this.defaultCheckDepth ||
+      index + 1 >= links.length
+    )
+      return;
+    const next = links
+      .slice(index, index + SIBLING_WINDOW)
+      .filter((t) => isConditionValid(t.condition, context));
+    const filters: Partial<
+      InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>
+    >[] = [];
+    if (parentActions) {
+      const action = parentActions.find(
+        (a) => this.schema.actionToRelations[a]?.length,
+      );
+      if (!action) return;
+      const relation = this.schema.actionToRelations[action][0] as string;
+      const propagate = parentActions.some(
+        (a) => this.schema.hierarchyPropagation?.[a]?.length,
+      );
+      for (const { object } of next) {
+        filters.push({ object, relation });
+        if (propagate)
+          for (const rel of this.hierRels)
+            filters.push({ subject: object, relation: rel });
+      }
+    } else {
+      for (const { object } of next)
+        for (const relation of this.groupRels)
+          filters.push({ subject: object, relation });
+    }
+    await reader.warm(filters);
+  }
+
   /**
    * Core recursive resolution with cycle-aware memoization.
    *
@@ -1684,14 +1728,14 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     }
     // Cross-check: a subproblem proven path-free by an earlier check in this
     // operation (deny mode only — see ResolveState.sharedNeg).
-    if (state.sharedNeg?.has(`${key}@${state.ctxKey}`)) {
+    if (state.sharedNeg?.has(key)) {
       return { value: false, stable: true };
     }
     // Cross-check: a subproblem with a known granting path that fits the budget
     // from here (deny mode only — see ResolveState.sharedPos). On a non-fit we
     // fall through to the real walk; we never deny on a miss.
     if (state.sharedPos !== undefined) {
-      const cachedLen = state.sharedPos.get(`${key}@${state.ctxKey}`);
+      const cachedLen = state.sharedPos.get(key);
       if (
         cachedLen !== undefined &&
         state.depth + cachedLen <= this.defaultCheckDepth
@@ -1732,11 +1776,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
     const targets = this.targetIdentifiers(onWhat);
     state.visited.add(key);
     let stable = true;
-    const posKey = `${key}@${state.ctxKey}`;
     const recordPos = (len: number) => {
       if (state.sharedPos === undefined) return;
-      const prev = state.sharedPos.get(posKey);
-      if (prev === undefined || len < prev) state.sharedPos.set(posKey, len);
+      const prev = state.sharedPos.get(key);
+      if (prev === undefined || len < prev) state.sharedPos.set(key, len);
     };
     // A grant found at this very frame: path length 0, leaf depth = state.depth.
     const grantHere = (): ResolveOutcome => {
@@ -1793,24 +1836,16 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       //    wildcard membership (`everyone(type)` is a member of the group) lets
       //    every subject of that type inherit the group's access.
       for (const groupRelation of this.groupRels) {
-        const memberships = await state.reader.findTuples({
-          subject: who as TupleSubject<
-            SchemaSubjectTypes<S>,
-            SchemaObjectTypes<S>
-          >,
-          relation: groupRelation,
-        });
-        const wildMemberships =
-          who.id === PUBLIC_ID
-            ? []
-            : await state.reader.findTuples({
-                subject: { type: who.type, id: PUBLIC_ID } as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
-                relation: groupRelation,
-              });
-        for (const membership of [...memberships, ...wildMemberships]) {
+        const links = await this.memberships(who, groupRelation, state.reader);
+        for (const [i, membership] of links.entries()) {
+          if (i % SIBLING_WINDOW === 1)
+            await this.warmSiblings(
+              state.reader,
+              links,
+              i,
+              state.depth,
+              context,
+            );
           if (!isConditionValid(membership.condition, context)) continue;
           const sub = await this.resolveAccess(
             membership.object,
@@ -1833,13 +1868,19 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
           for (const target of targets) {
             for (const hierRelation of this.hierRels) {
               const parentLinks = await state.reader.findTuples({
-                subject: target as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
+                subject: target as TypedObject<S>,
                 relation: hierRelation,
               });
-              for (const link of parentLinks) {
+              for (const [i, link] of parentLinks.entries()) {
+                if (i % SIBLING_WINDOW === 1)
+                  await this.warmSiblings(
+                    state.reader,
+                    parentLinks,
+                    i,
+                    state.depth,
+                    context,
+                    parentActions,
+                  );
                 if (!isConditionValid(link.condition, context)) continue;
                 for (const parentAction of parentActions) {
                   const sub = await this.resolveAccess(
@@ -1862,7 +1903,7 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
 
       if (stable) {
         state.resolved.set(key, false);
-        state.sharedNeg?.add(`${key}@${state.ctxKey}`);
+        state.sharedNeg?.add(key);
       }
       return { value: false, stable };
     } finally {
@@ -1953,24 +1994,10 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       }
 
       for (const groupRelation of this.groupRels) {
-        const memberships = await reader.findTuples({
-          subject: who as TupleSubject<
-            SchemaSubjectTypes<S>,
-            SchemaObjectTypes<S>
-          >,
-          relation: groupRelation,
-        });
-        const wildMemberships =
-          who.id === PUBLIC_ID
-            ? []
-            : await reader.findTuples({
-                subject: { type: who.type, id: PUBLIC_ID } as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
-                relation: groupRelation,
-              });
-        for (const membership of [...memberships, ...wildMemberships]) {
+        const links = await this.memberships(who, groupRelation, reader);
+        for (const [i, membership] of links.entries()) {
+          if (i % SIBLING_WINDOW === 1)
+            await this.warmSiblings(reader, links, i, depth, context);
           if (!isConditionValid(membership.condition, context)) continue;
           const child = await this.explainAccess(
             membership.object,
@@ -2003,13 +2030,20 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
         if (parentActions && parentActions.length > 0) {
           for (const target of targets) {
             for (const hierRelation of this.hierRels) {
-              for (const link of await reader.findTuples({
-                subject: target as TupleSubject<
-                  SchemaSubjectTypes<S>,
-                  SchemaObjectTypes<S>
-                >,
+              const parentLinks = await reader.findTuples({
+                subject: target as TypedObject<S>,
                 relation: hierRelation,
-              })) {
+              });
+              for (const [i, link] of parentLinks.entries()) {
+                if (i % SIBLING_WINDOW === 1)
+                  await this.warmSiblings(
+                    reader,
+                    parentLinks,
+                    i,
+                    depth,
+                    context,
+                    parentActions,
+                  );
                 if (!isConditionValid(link.condition, context)) continue;
                 for (const parentAction of parentActions) {
                   const child = await this.explainAccess(
@@ -2110,136 +2144,68 @@ export class AuthSystem<S extends AuthSchema<any, any, any, any, any>> {
       frames.push({ obj, act, h });
     };
     enqueue(onWhat, canThey as string, 0);
-    for (const { obj, act, h } of frames) {
-      if (h === cap && this.maxDepthBehavior === "deny") continue;
-      if (!this.schema.actionToRelations[act]?.length) continue;
-      const parents = this.schema.hierarchyPropagation?.[act];
-      if (!parents?.length) continue;
-      for (const target of this.targetIdentifiers(obj)) {
-        for (const relation of this.hierRels) {
-          const links = await reader.findTuples({
-            subject: target as TupleSubject<
-              SchemaSubjectTypes<S>,
-              SchemaObjectTypes<S>
-            >,
-            relation,
-          });
-          for (const link of links) {
-            if (!isConditionValid(link.condition, context)) continue;
-            for (const parentAction of parents)
-              enqueue(link.object, parentAction as string, h + 1);
+    for (let start = 0; start < frames.length; ) {
+      const frontier = frames.slice(start);
+      start = frames.length;
+      await readInOrder(
+        frontier,
+        async ({ obj, act, h }) => {
+          if (h === cap && this.maxDepthBehavior === "deny") return;
+          if (!this.schema.actionToRelations[act]?.length) return;
+          const parents = this.schema.hierarchyPropagation?.[act];
+          if (!parents?.length) return;
+          const links = await Promise.all(
+            this.targetIdentifiers(obj).map((target) =>
+              this.readEdges(
+                reader,
+                { subject: target as TypedObject<S> },
+                this.hierRels,
+              ),
+            ),
+          );
+          return { parents, links };
+        },
+        (edges, { h }) => {
+          if (!edges) return;
+          for (const links of edges.links) {
+            for (const link of links) {
+              if (!isConditionValid(link.condition, context)) continue;
+              for (const parentAction of edges.parents)
+                enqueue(link.object, parentAction as string, h + 1);
+            }
           }
-        }
-      }
+        },
+      );
     }
     return { frames, truncated };
   }
 
-  /** Recursively collect subjects that are members of `group` (nested groups). */
-  private async collectGroupMembers(
-    group: { type: string; id: string },
-    add: (s: { type: string; id: string }) => void,
-    seen: Map<string, number>,
-    depth: number,
+  /** Keep relation order, avoiding a copy for the common single edge kind. */
+  private async readEdges(
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-  ): Promise<void> {
-    if (depth > this.defaultCheckDepth) return;
-    const k = reader.identity(group);
-    // A shorter route leaves more budget for nested members.
-    const prior = seen.get(k);
-    if (prior !== undefined && prior <= depth) return;
-    seen.set(k, depth);
-    if (group.id === PUBLIC_ID) {
-      // A wildcard `{type, "*"}` matches every concrete group of that type, so
-      // members of ALL groups of this type inherit. Over-inclusion is harmless
-      // because every candidate is confirmed with a forward check afterwards.
-      for (const groupRelation of this.groupRels) {
-        const all = await reader.findTuples({ relation: groupRelation });
-        for (const t of all) {
-          if (t.object.type !== group.type) continue;
-          add(t.subject);
-          await this.collectGroupMembers(
-            t.subject,
-            add,
-            seen,
-            depth + 1,
-            reader,
-          );
-        }
-      }
-    } else {
-      for (const groupRelation of this.groupRels) {
-        const members = await reader.findSubjects(
-          group as AnyObject<SchemaObjectTypes<S>>,
-          groupRelation,
-        );
-        for (const member of members) {
-          add(member);
-          await this.collectGroupMembers(member, add, seen, depth + 1, reader);
-        }
-      }
-    }
+    endpoint: Partial<InputTuple<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>>,
+    relations: readonly string[],
+  ) {
+    if (relations.length === 1)
+      return reader.findTuples({ ...endpoint, relation: relations[0] });
+    const rows = await Promise.all(
+      relations.map((relation) => reader.findTuples({ ...endpoint, relation })),
+    );
+    return rows.flat();
   }
 
-  /** All groups (transitively) that `subject` belongs to. */
-  private async findGroupsRecursive(
-    subject: { type: string; id: string },
-    maxDepth: number,
-    visitedGroups: Set<string>,
+  /** Reverse membership requires conditions, including for wildcard groups. */
+  private async readMembers(
+    group: { type: string; id: string },
     reader: Reader<SchemaSubjectTypes<S>, SchemaObjectTypes<S>>,
-    context?: Record<string, unknown>,
-  ): Promise<AnyObject<SchemaObjectTypes<S>>[]> {
-    if (maxDepth <= 0) return [];
-    const subjectKey = reader.identity(subject);
-    if (visitedGroups.has(subjectKey)) return [];
-    visitedGroups.add(subjectKey);
-
-    const all: AnyObject<SchemaObjectTypes<S>>[] = [];
-    const seen = new Set<string>();
-    for (const groupRelation of this.groupRels) {
-      const memberships = await reader.findTuples({
-        subject: subject as TupleSubject<
-          SchemaSubjectTypes<S>,
-          SchemaObjectTypes<S>
-        >,
-        relation: groupRelation,
-      });
-      // Wildcard memberships (`everyone(type)` is a member) apply to every
-      // subject of that type, so a concrete subject inherits those groups too.
-      const wildMemberships =
-        subject.id === PUBLIC_ID
-          ? []
-          : await reader.findTuples({
-              subject: { type: subject.type, id: PUBLIC_ID } as TupleSubject<
-                SchemaSubjectTypes<S>,
-                SchemaObjectTypes<S>
-              >,
-              relation: groupRelation,
-            });
-      for (const tuple of [...memberships, ...wildMemberships]) {
-        if (!isConditionValid(tuple.condition, context)) continue;
-        const group = tuple.object as AnyObject<SchemaObjectTypes<S>>;
-        const gk = reader.identity(group);
-        if (!seen.has(gk)) {
-          seen.add(gk);
-          all.push(group);
-        }
-        const parents = await this.findGroupsRecursive(
-          group,
-          maxDepth - 1,
-          new Set(visitedGroups),
-          reader,
-          context,
-        );
-        for (const pg of parents) {
-          const pk = reader.identity(pg);
-          if (!seen.has(pk)) {
-            seen.add(pk);
-            all.push(pg);
-          }
-        }
-      }
-    }
-    return all;
+  ) {
+    if (group.id !== PUBLIC_ID)
+      return this.readEdges(
+        reader,
+        { object: group as TypedObject<S> },
+        this.groupRels,
+      );
+    const rows = await this.readEdges(reader, {}, this.groupRels);
+    return rows.filter((t) => t.object.type === group.type);
   }
 }

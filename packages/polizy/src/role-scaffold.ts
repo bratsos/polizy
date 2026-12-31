@@ -18,7 +18,7 @@ import type {
  * may grant stays compile-time-checked, and only the role *name* (born at
  * runtime) is a string.
  *
- * It adds, to an existing schema:
+ * The scaffold adds the following schema elements.
  *  - a `role` object type,
  *  - a reserved `assignee` **group** relation (subject -> role membership), and
  *  - one `cap_<action>` **direct** relation per grantable action, appended to

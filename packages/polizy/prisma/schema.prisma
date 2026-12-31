@@ -19,9 +19,10 @@ model PolizyTuple {
 
   // Each relationship is unique; enables idempotent upserts.
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  // Lookups: "what does this subject have?" and "who has this object?"
-  @@index([subjectType, subjectId, relation])
+  // The unique key already serves subject and subject + relation reads.
   @@index([objectType, objectId, relation])
+  // Wildcard group and field hierarchy traversal, plus relation pages.
+  @@index([relation, id])
 }
 
 // Optional catalog for the runtime-roles feature (RoleRegistry + PrismaRoleCatalog).
@@ -34,6 +35,6 @@ model PolizyRole {
   label   String?
   actions Json // string[] of granted action names (denormalized cache)
 
+  // Also serves list(tenant) ordered by key.
   @@unique([tenant, key])
-  @@index([tenant])
 }

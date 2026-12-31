@@ -11,7 +11,8 @@ import type {
   TupleId,
 } from "./types";
 
-const keyOf = (o: { type: string; id: string }): string => `${o.type}:${o.id}`;
+const keyOf = (o: { type: string; id: string }): string =>
+  `${o.type.length}:${o.type}${o.id}`;
 const EMPTY: ReadonlySet<TupleId> = new Set();
 
 /**
@@ -20,8 +21,7 @@ const EMPTY: ReadonlySet<TupleId> = new Set();
  * The canonical data is `tuples` (a Map by id), but every read first narrows to
  * a candidate set via one of three secondary indexes — by subject, by object,
  * by relation — so a lookup costs O(matches) instead of O(T) (a full scan).
- * `broaden()` in the read layer emits exactly these three filter shapes, so the
- * adapter serves them straight from the matching index. Index iteration order
+ * The smallest applicable bucket bounds multi-column filters. Index iteration order
  * is naturally id-ascending (ids increase monotonically and are never reused),
  * which preserves the stable pagination order the contract requires.
  */
@@ -31,6 +31,7 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
   private readonly byObject = new Map<string, Set<TupleId>>();
   private readonly byRelation = new Map<string, Set<TupleId>>();
   private nextId = 1;
+  snapshots = 0;
 
   generateId(): TupleId {
     return (this.nextId++).toString();
@@ -73,11 +74,9 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
     TupleStore.drop(this.byRelation, tuple.relation, id);
   }
 
-  /** O(deg(subject)) idempotency lookup — replaces the old O(T) findExisting scan. */
+  /** Avoid scanning a prolific subject on every insert into a different object. */
   findExisting(input: InputTuple<S, O>): StoredTuple<S, O> | undefined {
-    const candidates = this.bySubject.get(keyOf(input.subject));
-    if (!candidates) return undefined;
-    for (const id of candidates) {
+    for (const id of this.candidates(input)) {
       const tuple = this.tuples.get(id);
       if (
         tuple &&
@@ -91,17 +90,24 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
     return undefined;
   }
 
-  /** Narrow to the most selective index present (subject > object > relation). */
+  /** Every bucket preserves insertion order, so using the smallest is stable. */
   private candidates(filter: {
     subject?: { type: string; id: string };
     object?: { type: string; id: string };
     relation?: Relation;
   }): Iterable<TupleId> {
-    if (filter.subject)
-      return this.bySubject.get(keyOf(filter.subject)) ?? EMPTY;
-    if (filter.object) return this.byObject.get(keyOf(filter.object)) ?? EMPTY;
-    if (filter.relation) return this.byRelation.get(filter.relation) ?? EMPTY;
-    return this.tuples.keys();
+    let bucket = filter.subject
+      ? (this.bySubject.get(keyOf(filter.subject)) ?? EMPTY)
+      : undefined;
+    if (filter.object) {
+      const objects = this.byObject.get(keyOf(filter.object)) ?? EMPTY;
+      if (!bucket || objects.size < bucket.size) bucket = objects;
+    }
+    if (filter.relation) {
+      const relations = this.byRelation.get(filter.relation) ?? EMPTY;
+      if (!bucket || relations.size < bucket.size) bucket = relations;
+    }
+    return bucket ?? this.tuples.keys();
   }
 
   readTuples(
@@ -109,6 +115,16 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
     options?: { limit?: number; offset?: number },
   ): StoredTuple<S, O>[] {
     const results: StoredTuple<S, O>[] = [];
+    const offset = options?.offset ?? 0;
+    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
+    if (limit === 0) return [];
+    // Preserve historical slice semantics for non-standard pagination.
+    const page =
+      Number.isSafeInteger(offset) &&
+      offset >= 0 &&
+      (limit === Number.POSITIVE_INFINITY ||
+        (Number.isSafeInteger(limit) && limit >= 0));
+    let skipped = 0;
     for (const id of this.candidates(filter)) {
       const tuple = this.tuples.get(id);
       if (!tuple) continue;
@@ -117,11 +133,11 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
       if (filter.object && !deepEqual(tuple.object, filter.object)) continue;
       if (filter.condition && !deepEqual(tuple.condition, filter.condition))
         continue;
+      if (page && skipped++ < offset) continue;
       results.push(tuple);
+      if (page && results.length >= limit) break;
     }
-    const offset = options?.offset ?? 0;
-    const limit = options?.limit ?? Number.POSITIVE_INFINITY;
-    return results.slice(offset, offset + limit);
+    return page ? results : results.slice(offset, offset + limit);
   }
 
   readSubjects(
@@ -131,7 +147,7 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
   ): Subject<S>[] {
     const subjects: Subject<S>[] = [];
     const seen = new Set<string>();
-    for (const id of this.byObject.get(keyOf(object)) ?? EMPTY) {
+    for (const id of this.candidates({ object, relation })) {
       const tuple = this.tuples.get(id);
       if (
         tuple &&
@@ -156,7 +172,7 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
   ): AnyObject<O>[] {
     const objects: AnyObject<O>[] = [];
     const seen = new Set<string>();
-    for (const id of this.bySubject.get(keyOf(subject)) ?? EMPTY) {
+    for (const id of this.candidates({ subject, relation })) {
       const tuple = this.tuples.get(id);
       if (
         tuple &&
@@ -184,18 +200,31 @@ class TupleStore<S extends SubjectType, O extends ObjectType> {
     was?: Relation;
     onWhat?: { type: string; id: string };
   }): Iterable<TupleId> {
-    if (filter.who) return this.bySubject.get(keyOf(filter.who)) ?? EMPTY;
+    if (filter.who)
+      return this.candidates({
+        subject: filter.who,
+        relation: filter.was,
+        object: filter.onWhat,
+      });
     if (filter.onWhat) {
       const key = keyOf(filter.onWhat);
-      const union = new Set<TupleId>(this.byObject.get(key) ?? EMPTY);
-      for (const id of this.bySubject.get(key) ?? EMPTY) union.add(id);
+      const objects = this.byObject.get(key) ?? EMPTY;
+      const subjects = this.bySubject.get(key) ?? EMPTY;
+      if (filter.was) {
+        const rel = this.byRelation.get(filter.was) ?? EMPTY;
+        if (rel.size <= objects.size + subjects.size) return rel;
+      }
+      if (!objects.size) return subjects;
+      if (!subjects.size) return objects;
+      const union = new Set<TupleId>(objects);
+      for (const id of subjects) union.add(id);
       return union;
     }
     if (filter.was) return this.byRelation.get(filter.was) ?? EMPTY;
     return this.tuples.keys();
   }
 
-  /** Deep copy for point-in-time snapshots: copies each tuple and reindexes. */
+  /** Fork on the first mutation while a reader holds this version. */
   clone(): TupleStore<S, O> {
     const copy = new TupleStore<S, O>();
     for (const tuple of this.tuples.values()) {
@@ -210,7 +239,8 @@ function snapshotReader<S extends SubjectType, O extends ObjectType>(
   store: TupleStore<S, O>,
 ): ReadOnlyStorage<S, O> {
   return {
-    findTuples: async (filter, options) => store.readTuples(filter, options),
+    findTuples: async (filter, options) =>
+      store.readTuples(filter, options).map((t) => ({ ...t })),
     findSubjects: async (object, relation, options) =>
       store.readSubjects(object, relation, options),
     findObjects: async (subject, relation, options) =>
@@ -224,8 +254,7 @@ function snapshotReader<S extends SubjectType, O extends ObjectType>(
  * Results returned by methods like {@link findTuples} are live references to the stored
  * objects themselves, rather than deep copies, to maximize performance. Modifying these
  * objects directly will corrupt the store and its internal indexes silently. You should
- * treat all returned tuples as immutable, or use {@link withSnapshot} to obtain an
- * isolated, consistent point-in-time copy.
+ * treat all returned tuples as immutable, including nested values on snapshots.
  */
 export class InMemoryStorageAdapter<
   S extends SubjectType = SubjectType,
@@ -237,6 +266,10 @@ export class InMemoryStorageAdapter<
     object: (o: O) => O;
   };
   private store = new TupleStore<S, O>();
+
+  private forkIfPinned() {
+    if (this.store.snapshots) this.store = this.store.clone();
+  }
 
   async write(tuples: InputTuple<S, O>[]) {
     const result: StoredTuple<S, O>[] = [];
@@ -250,6 +283,7 @@ export class InMemoryStorageAdapter<
           // Replace, never mutate: tuples already returned (e.g. by explain())
           // keep the condition they were read with. Indexes hold ids only.
           const updated = { ...existing, condition: inputTuple.condition };
+          this.forkIfPinned();
           this.store.tuples.set(existing.id, updated);
           result.push(updated);
           continue;
@@ -257,6 +291,7 @@ export class InMemoryStorageAdapter<
         result.push(existing);
         continue;
       }
+      this.forkIfPinned();
       const newTuple: StoredTuple<S, O> = {
         ...inputTuple,
         id: this.store.generateId(),
@@ -292,6 +327,7 @@ export class InMemoryStorageAdapter<
       }
       idsToDelete.push(id);
     }
+    if (idsToDelete.length) this.forkIfPinned();
     for (const id of idsToDelete) this.store.removeId(id);
     return idsToDelete.length;
   }
@@ -320,13 +356,19 @@ export class InMemoryStorageAdapter<
   }
 
   /**
-   * Run `fn` against a point-in-time copy of the store. A write that lands while
-   * `fn` is in flight changes the live store, not the copy, so the operation
-   * sees one coherent view without blocking writers.
+   * Pin the current store for the callback. Readers share its indexes. The
+   * first overlapping mutation forks the store in O(tuple count) time. Treat
+   * returned values as immutable and use the reader only inside the callback.
    */
   async withSnapshot<T>(
     fn: (reader: ReadOnlyStorage<S, O>) => Promise<T>,
   ): Promise<T> {
-    return fn(snapshotReader(this.store.clone()));
+    const pinned = this.store;
+    pinned.snapshots++;
+    try {
+      return await fn(snapshotReader(pinned));
+    } finally {
+      pinned.snapshots--;
+    }
   }
 }

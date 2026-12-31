@@ -31,7 +31,9 @@ it("keeps malformed JSON restrictions fail-closed on both Prisma read paths", as
       orm: {
         public: {
           PolizyTuple: {
-            where: () => ({ orderBy: () => ({ all: async () => rows }) }),
+            where: () => ({
+              orderBy: () => ({ select: () => ({ all: async () => rows }) }),
+            }),
           },
         },
       },

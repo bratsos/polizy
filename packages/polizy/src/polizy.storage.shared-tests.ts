@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import type { StorageAdapter } from "./polizy.storage";
+import type { ReadOnlyStorage, StorageAdapter } from "./polizy.storage";
 import type { InputTuple } from "./types";
 
 export type TestSubject = "user" | "document" | "group";
@@ -677,6 +677,86 @@ export function defineStorageAdapterTestSuite(
         0,
         "objectType filter for folder should return nothing",
       );
+    });
+
+    it("preserves each intermediate condition and id for duplicate keys in one write", async () => {
+      const tuple = {
+        subject: { type: "user" as const, id: "repeat" },
+        relation: "viewer",
+        object: { type: "document" as const, id: "doc" },
+      };
+      const first = { validUntil: new Date("2030-01-01") };
+      const replacement = { validSince: new Date("2020-01-01") };
+      const rows = await adapter.write([
+        { ...tuple, condition: first },
+        tuple,
+        { ...tuple, condition: replacement },
+        tuple,
+      ]);
+      assert.equal(new Set(rows.map((t) => t.id)).size, 1);
+      assert.deepEqual(
+        rows.map((t) => t.condition),
+        [first, first, replacement, replacement],
+      );
+      assert.deepEqual(
+        (await adapter.findTuples(tuple))[0]?.condition,
+        replacement,
+      );
+    });
+
+    it("findTuplesBatch agrees with ordered single-key reads on live and snapshot readers when implemented", async () => {
+      const subject = { type: "user" as const, id: "a" };
+      const object = { type: "document" as const, id: "d" };
+      await adapter.write([
+        { subject, relation: "owner", object },
+        {
+          subject,
+          relation: "viewer",
+          object,
+          condition: { validUntil: new Date("2030-01-01") },
+        },
+        { subject, relation: "viewer", object: { ...object, id: "e" } },
+        { subject: { ...subject, id: "b" }, relation: "editor", object },
+        { subject: { type: "group", id: "a" }, relation: "viewer", object },
+        { subject, relation: "viewer", object: { type: "folder", id: "d" } },
+      ]);
+      const verify = async (
+        reader: ReadOnlyStorage<TestSubject, TestObject>,
+      ) => {
+        if (!reader.findTuplesBatch) return;
+        for (const by of ["subject", "object"] as const) {
+          const { type, id } = by === "subject" ? subject : object;
+          const ids = [id, by === "subject" ? "b" : "e"];
+          const query = { by, type, ids: [...ids, id, "absent"] };
+          assert.deepEqual(
+            await reader.findTuplesBatch({ ...query, ids: [] }),
+            [],
+          );
+          assert.deepEqual(
+            await reader.findTuplesBatch({ ...query, relations: [] }),
+            [],
+          );
+          for (const relations of [undefined, ["viewer", "editor"]]) {
+            const rows = await reader.findTuplesBatch({ ...query, relations });
+            assert.ok(
+              rows.every((t) => t[by].type === type && ids.includes(t[by].id)),
+            );
+            for (const key of ids) {
+              const single = await reader.findTuples({
+                [by]: { type, id: key },
+              });
+              assert.deepEqual(
+                rows.filter((t) => t[by].id === key),
+                single.filter(
+                  (t) => !relations || relations.includes(t.relation),
+                ),
+              );
+            }
+          }
+        }
+      };
+      await verify(adapter);
+      await adapter.withSnapshot?.(verify);
     });
 
     it("withSnapshot() exposes a reader that sees written tuples (when implemented)", async () => {

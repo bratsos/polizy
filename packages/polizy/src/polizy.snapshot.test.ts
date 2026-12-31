@@ -122,3 +122,51 @@ describe("withSnapshot (point-in-time reads)", () => {
     );
   });
 });
+
+it("pins nested snapshots across deletes, updates and rejected callbacks", async () => {
+  const storage = new InMemoryStorageAdapter();
+  const tuple = { subject: U("a"), relation: "viewer", object: D("0") };
+  await storage.write([tuple]);
+  await storage.withSnapshot(async (outer) => {
+    await storage.write([{ ...tuple, condition: { validUntil: new Date(0) } }]);
+    await assert.rejects(
+      storage.withSnapshot(async (inner) => {
+        await storage.delete({ onWhat: tuple.object });
+        assert.deepEqual(await storage.findTuples({}), []);
+        assert.equal(
+          (await inner.findTuples({}))[0]?.condition?.validUntil?.getTime(),
+          0,
+        );
+        throw new Error("callback");
+      }),
+      /callback/,
+    );
+    const [original] = await outer.findTuples({});
+    assert.ok(original);
+    assert.equal(original.condition, undefined);
+  });
+  const [later] = await storage.write([tuple]);
+  assert.equal(later?.id, "2");
+});
+
+it("does not traverse unrelated tuples for a read-only snapshot or the first page", async () => {
+  const storage = new InMemoryStorageAdapter();
+  let inspections = 0;
+  const last = {
+    type: "user",
+    get id() {
+      inspections++;
+      return "last";
+    },
+  };
+  await storage.write([
+    { subject: U("a"), relation: "viewer", object: D("1") },
+    { subject: last, relation: "viewer", object: D("2") },
+  ]);
+  inspections = 0;
+  await storage.withSnapshot(async (snap) => {
+    const page = await snap.findTuples({ relation: "viewer" }, { limit: 1 });
+    assert.equal(page.length, 1);
+  });
+  assert.equal(inspections, 0);
+});

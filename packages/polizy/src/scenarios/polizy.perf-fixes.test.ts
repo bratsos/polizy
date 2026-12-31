@@ -9,7 +9,7 @@ import { defineSchema, everyone } from "../types.ts";
 
 /**
  * Correctness + parity tests for the list-operation / read-layer performance work:
- *  - findGroupsRecursive must evaluate conditions WITH the check context, so
+ *  - visitGrants must evaluate conditions WITH the check context, so
  *    listAccessibleObjects matches check() for ABAC-conditioned memberships.
  *  - the shared positive memo must never change a decision (parity).
  */
@@ -32,7 +32,7 @@ const schema = defineSchema({
   hierarchyPropagation: { view: ["view"], edit: ["edit"], delete: [] },
 });
 
-describe("findGroupsRecursive honors the check context (ABAC parity)", () => {
+describe("visitGrants honors the check context (ABAC parity)", () => {
   it("listAccessibleObjects lists an object reachable via an attribute-conditioned membership when check() allows it", async () => {
     const authz = new AuthSystem({
       storage: new InMemoryStorageAdapter(),

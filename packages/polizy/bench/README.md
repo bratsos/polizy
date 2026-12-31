@@ -15,17 +15,22 @@ pnpm bench -- --quick           # one small size per workload (fast smoke)
 
 ## What it measures
 
-For each workload it reports two numbers:
+The harness counts `findTuples`, `findSubjects` and `findObjects` calls through a
+proxy without the optional `findTuplesBatch` hook. Use **reads** to track repeated
+work and cache reuse for single-key lookups. **Median ms** measures warmed iterations
+on the in-memory adapter. Timings depend on CPU, garbage collection and workload.
+The proxy has no SQL connection.
 
-- **reads** — storage round-trips (`findTuples` + `findSubjects` + `findObjects`)
-  for one operation, counted via a proxy adapter. This is the
-  adapter-independent signal for the read-batching and memoization work: it
-  doesn't depend on machine speed, so it's the stable number to watch and to
-  guard against regressions. (Lower is better.)
-- **median ms** — wall-clock median over warmed-up iterations against a plain
-  `InMemoryStorageAdapter`. Run with `node --expose-gc` (the `pnpm bench` script
-  already does) for steadier numbers. Treat these as indicative, not precise —
-  small/sub-millisecond cases are noise-dominated.
+For actual SQL counts and returned rows, use the PGlite [scale benchmark](../../../examples/scale-benchmark/README.md).
+For PostgreSQL query plans, [plans.sql](plans.sql) uses temporary tables and rolls
+back all the fixtures. Run these from the repository root with an isolated test
+database for the PostgreSQL command.
+
+```bash
+pnpm build
+pnpm --filter example-scale-benchmark queries
+psql -X "$POLIZY_TEST_POSTGRES_URL" -v ON_ERROR_STOP=1 -f packages/polizy/bench/plans.sql
+```
 
 ## Workloads
 
@@ -36,18 +41,10 @@ For each workload it reports two numbers:
 | `list-subjects` | reverse expansion of N users reaching a doc via a team |
 | `nested-groups` | a single `check` through a deep transitive group chain |
 | `deep-hierarchy` | a single `check` through a deep parent chain |
-| `explain-deny` | `explain` on a deny answer in a diamond group graph (2^depth paths) — shows the stable-negative memo keeping reads polynomial (`~2·depth+4`) where a naive walk is exponential |
+| `explain-deny` | `explain` on a deny answer in a diamond group graph (2^depth paths) — shows the stable-negative memo keeping reads polynomial where a naive walk is exponential |
 
-## Comparing against a published release
+## Interpreting a run
 
-This harness benchmarks only the current tree. To compare against a release,
-install it in a scratch directory and import both into a script:
-
-```bash
-mkdir /tmp/polizy-cmp && cd /tmp/polizy-cmp && npm i polizy@latest
-# then import { AuthSystem } from "polizy" (published) and from the local
-# packages/polizy/dist alongside, feeding both the same tuples.
-```
-
-The read counts are directly comparable across versions; wall-clock should use
-each version's own `InMemoryStorageAdapter`.
+Keep the adapter capabilities, fixture size and depth options fixed when measuring
+a query change. Verify matching decisions first. Track CPU time separately from
+storage calls, SQL statements and transferred rows.

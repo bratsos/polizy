@@ -73,6 +73,22 @@ describe("RoleRegistry", () => {
     });
   });
 
+  it("avoids rewriting unchanged catalog actions on idempotent toggles", async (t) => {
+    const catalog = new InMemoryRoleCatalog();
+    const registry = new RoleRegistry(authz, schema, { catalog });
+    const role = await registry.defineRole({
+      tenant: W,
+      name: "ops",
+      can: ["edit_bookings"],
+    });
+    const upsert = t.mock.method(catalog, "upsert");
+    await registry.grantToRole(role, "edit_bookings");
+    await registry.revokeFromRole(role, "view_bookings");
+    assert.equal(upsert.mock.callCount(), 0);
+    await registry.revokeFromRole(role, "edit_bookings");
+    assert.equal(upsert.mock.callCount(), 1);
+  });
+
   it("requires a scaffolded schema", () => {
     assert.throws(
       () =>

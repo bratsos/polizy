@@ -2,7 +2,11 @@
  * @module polizy/prisma-storage
  */
 
-import type { ReadOnlyStorage, StorageAdapter } from "./polizy.storage";
+import type {
+  ReadOnlyStorage,
+  StorageAdapter,
+  TupleBatch,
+} from "./polizy.storage";
 import type { RoleCatalogRecord, RoleCatalogStore } from "./role-registry";
 import type {
   AnyObject,
@@ -27,6 +31,7 @@ type PrismaClientLike = {
   $transaction?(operations: any[]): Promise<any[]>;
   polizyTuple: {
     upsert(args: any): any;
+    createManyAndReturn?(args: any): Promise<any[]>;
     deleteMany(args: any): Promise<{ count: number }>;
     findMany(args: any): Promise<any[]>;
   };
@@ -48,9 +53,9 @@ type PrismaAdapterOptions = {
    * Isolation level for {@link StorageAdapter.withSnapshot}. With Postgres use
    * `"RepeatableRead"` — MVCC means readers never block writers and writers
    * never block readers. SQLite ignores isolation levels (its read
-   * transaction is already a snapshot), so leave it unset there. Prisma 8
-   * honors it from `@prisma/orm-postgres` 8.0.0-rc.25; earlier release
-   * candidates ignore it and read at READ COMMITTED.
+   * transaction is already a snapshot), so leave it unset there. For Prisma 8,
+   * use `@prisma/orm-postgres` 8.0.0-rc.25 or later for configurable snapshot
+   * isolation.
    */
   snapshotIsolationLevel?: string;
   /**
@@ -142,65 +147,120 @@ function tupleWhere(filter: Partial<InputTuple>): Record<string, unknown> {
   return where;
 }
 
-// Read queries, parameterised by the `polizyTuple` delegate so the live client
-// and a transaction-scoped snapshot resolve reads through the same code.
+// The unique key fixes the opposite endpoint and relation, so each projected
+// endpoint occurs just once. Avoid fetching, decoding or deduplicating full tuples.
+function endpointReader<S extends SubjectType, O extends ObjectType>(
+  find: (
+    where: Record<string, unknown>,
+    typeColumn: string,
+    idColumn: string,
+  ) => PromiseLike<any[]>,
+): Pick<ReadOnlyStorage<S, O>, "findSubjects" | "findObjects"> {
+  return {
+    async findSubjects(object, relation, options) {
+      const rows = await find(
+        {
+          objectType: object.type,
+          objectId: object.id,
+          relation,
+          ...(options?.subjectType && { subjectType: options.subjectType }),
+        },
+        "subjectType",
+        "subjectId",
+      );
+      return rows.map((r) => ({ type: r.subjectType as S, id: r.subjectId }));
+    },
+    async findObjects(subject, relation, options) {
+      const rows = await find(
+        {
+          subjectType: subject.type,
+          subjectId: subject.id,
+          relation,
+          ...(options?.objectType && { objectType: options.objectType }),
+        },
+        "objectType",
+        "objectId",
+      );
+      return rows.map((r) => ({ type: r.objectType as O, id: r.objectId }));
+    },
+  };
+}
 
-async function queryTuples<S extends SubjectType, O extends ObjectType>(
-  tuple: TupleDelegate,
-  filter: Partial<InputTuple<S, O>>,
-  options?: { limit?: number; offset?: number },
+const tupleFields = {
+  id: true,
+  subjectType: true,
+  subjectId: true,
+  relation: true,
+  objectType: true,
+  objectId: true,
+  condition: true,
+};
+
+// Keep statements inside SQLite's conservative 999-bind limit, even if an
+// adapter is called directly or a schema has an unusually large relation set.
+// Split on distinct IDs only, preserving the database's order within each ID.
+async function readBatch<S extends SubjectType, O extends ObjectType>(
+  { ids, relations }: TupleBatch,
+  query: (ids: string[], relations?: readonly string[]) => PromiseLike<any[]>,
 ): Promise<StoredTuple<S, O>[]> {
-  const results = await tuple.findMany({
-    where: tupleWhere(filter),
-    ...(options?.offset !== undefined ? { skip: options.offset } : {}),
-    ...(options?.limit !== undefined ? { take: options.limit } : {}),
-    orderBy: { id: "asc" },
-  });
-  return results.map(mapPrismaTupleToStoredTuple) as StoredTuple<S, O>[];
+  if (!ids.length || relations?.length === 0) return [];
+  const distinct = ids.length > 256 ? [...new Set(ids)] : ids;
+  const filter =
+    relations && relations.length > 512 ? new Set(relations) : undefined;
+  const result: StoredTuple<S, O>[] = [];
+  for (let i = 0; i < distinct.length; i += 256) {
+    const rows = await query(
+      distinct.slice(i, i + 256),
+      filter ? undefined : relations,
+    );
+    for (const row of rows) {
+      if (!filter || filter.has(row.relation))
+        result.push(mapPrismaTupleToStoredTuple<S, O>(row));
+    }
+  }
+  return result;
 }
 
-async function querySubjects<S extends SubjectType, O extends ObjectType>(
+/** Both live reads and snapshot reads use the delegate they were handed. */
+function prismaReader<S extends SubjectType, O extends ObjectType>(
   tuple: TupleDelegate,
-  object: AnyObject<O>,
-  relation: Relation,
-  options?: { subjectType?: S },
-): Promise<Subject<S>[]> {
-  const results = await tuple.findMany({
-    where: {
-      objectType: object.type,
-      objectId: object.id,
-      relation: relation,
-      ...(options?.subjectType && { subjectType: options.subjectType }),
+): ReadOnlyStorage<S, O> {
+  return {
+    ...endpointReader<S, O>((where, type, id) =>
+      tuple.findMany({
+        where,
+        select: { [type]: true, [id]: true },
+      }),
+    ),
+    async findTuples(filter, options) {
+      if (options?.limit === 0) return [];
+      const where = tupleWhere(filter);
+      // Prisma 6/7 treats JSON objects as filter expressions unless wrapped.
+      if (filter.condition !== undefined)
+        where.condition = { equals: filter.condition };
+      const rows = await tuple.findMany({
+        where,
+        ...(options?.offset !== undefined ? { skip: options.offset } : {}),
+        ...(options?.limit !== undefined ? { take: options.limit } : {}),
+        orderBy: { id: "asc" },
+        select: tupleFields,
+      });
+      return rows.map(mapPrismaTupleToStoredTuple<S, O>);
     },
-    distinct: ["subjectType", "subjectId"],
-    select: { subjectType: true, subjectId: true },
-  });
-  return results.map((r: { subjectType: string; subjectId: string }) => ({
-    type: r.subjectType as S,
-    id: r.subjectId,
-  }));
-}
-
-async function queryObjects<S extends SubjectType, O extends ObjectType>(
-  tuple: TupleDelegate,
-  subject: Subject<S>,
-  relation: Relation,
-  options?: { objectType?: O },
-): Promise<AnyObject<O>[]> {
-  const results = await tuple.findMany({
-    where: {
-      subjectType: subject.type,
-      subjectId: subject.id,
-      relation: relation,
-      ...(options?.objectType && { objectType: options.objectType }),
+    findTuplesBatch(batch) {
+      return readBatch<S, O>(batch, (ids, relations) =>
+        tuple.findMany({
+          where: {
+            [`${batch.by}Type`]: batch.type,
+            [`${batch.by}Id`]: { in: ids },
+            ...(relations && { relation: { in: relations } }),
+          },
+          orderBy: { id: "asc" },
+          select: tupleFields,
+        }),
+      );
     },
-    distinct: ["objectType", "objectId"],
-    select: { objectType: true, objectId: true },
-  });
-  return results.map((r: { objectType: string; objectId: string }) => ({
-    type: r.objectType as O,
-    id: r.objectId,
-  }));
+  };
 }
 
 /**
@@ -246,6 +306,105 @@ function conditionUpdate(tuple: InputTuple) {
   return tuple.condition !== undefined ? { condition: tuple.condition } : {};
 }
 
+async function upsertInOrder(
+  tuples: InputTuple[],
+  upsert: (tuple: InputTuple) => PromiseLike<any>,
+) {
+  const rows: any[] = [];
+  for (const tuple of tuples) rows.push(await upsert(tuple));
+  return rows;
+}
+
+type TupleKey = ReturnType<typeof tupleKey>;
+type CreateRow = TupleKey & { condition?: Condition };
+const identity = (key: TupleKey) =>
+  JSON.stringify([
+    key.subjectType,
+    key.subjectId,
+    key.relation,
+    key.objectType,
+    key.objectId,
+  ]);
+
+/**
+ * Runs entirely on the caller's transaction. A bulk RETURNING clause need not
+ * preserve order. Insert the first occurrence of each key once, match its row
+ * by all five columns, and apply conflicts and later conditions in input order.
+ * Each result retains the condition in effect at that position.
+ */
+async function writeReturning(
+  tuples: InputTuple[],
+  insert: (rows: CreateRow[]) => PromiseLike<any[]>,
+  upsert: (tuple: InputTuple) => PromiseLike<any>,
+  options: {
+    sqlite?: TupleDelegate;
+    readConflicts?: (keys: TupleKey[]) => PromiseLike<any[]>;
+  },
+) {
+  const result: any[] = [];
+  // 128 * 7 columns stays below SQLite's classic 999 variable ceiling.
+  for (let i = 0; i < tuples.length; i += 128) {
+    const pending = tuples.slice(i, i + 128).map((tuple) => {
+      const key = tupleKey(tuple);
+      // Undefined equality filters can be omitted by Prisma. Never issue a
+      // broadened lookup for malformed input from an untyped caller.
+      if (Object.values(key).some((value) => typeof value !== "string"))
+        throw new TypeError("polizy: tuple identity fields must be strings");
+      return { tuple, key, id: identity(key) };
+    });
+    const first = new Map<string, CreateRow>();
+    for (const { tuple, key, id } of pending) {
+      if (!first.has(id)) first.set(id, { ...key, ...conditionUpdate(tuple) });
+    }
+    const current = new Map<string, any>();
+    if (options.sqlite) {
+      // SQLite lacks skipDuplicates but serializes writers. Probe the unique
+      // index inside the same transaction. Never use pre-read rows on Postgres.
+      const existing = await options.sqlite.findMany({
+        where: {
+          OR: [...new Map(pending.map(({ id, key }) => [id, key])).values()],
+        },
+        select: tupleFields,
+      });
+      for (const row of existing) {
+        const id = identity(row);
+        first.delete(id);
+        current.set(id, row);
+      }
+    }
+    const inserted = new Map<string, any>();
+    if (first.size) {
+      for (const row of await insert([...first.values()])) {
+        inserted.set(identity(row), row);
+      }
+    }
+    if (options.readConflicts && inserted.size !== first.size) {
+      // Only unchanged re-grants can share a lookup. Read after the INSERT
+      // so even a concurrent winner is visible at READ COMMITTED.
+      const skipped: TupleKey[] = [];
+      for (const [id, row] of first) {
+        if (!inserted.has(id) && row.condition === undefined) skipped.push(row);
+      }
+      if (skipped.length > 1) {
+        for (const row of await options.readConflicts(skipped)) {
+          current.set(identity(row), row);
+        }
+      }
+    }
+    for (const { tuple, id } of pending) {
+      let row = inserted.get(id);
+      if (row) inserted.delete(id);
+      else if (tuple.condition === undefined) row = current.get(id);
+      // Upsert changed conditions, unresolved conflicts and rows deleted
+      // between ON CONFLICT DO NOTHING and the follow-up read.
+      row ??= await upsert(tuple);
+      current.set(id, row);
+      result.push(row);
+    }
+  }
+  return result;
+}
+
 /**
  * Storage adapter for Prisma 6, 7 and 8.
  *
@@ -276,12 +435,11 @@ export function PrismaAdapter<
       : undefined;
   if (!inTransaction && !transaction) cannotWriteAtomically();
   const adapter: StorageAdapter<S, O> = {
+    ...prismaReader<S, O>(p.polizyTuple),
     async write(tuples: InputTuple<S, O>[]): Promise<StoredTuple<S, O>[]> {
-      // Idempotent upsert per tuple, atomically, preserving input order.
-      // The `where` targets the `@@unique([...])` compound key, whose
-      // generated name Prisma derives by joining the fields with `_`.
+      if (!tuples.length) return [];
       type Delegate = PrismaClientLike["polizyTuple"];
-      const upsert = (delegate: Delegate, tuple: InputTuple<S, O>) => {
+      const upsert = (delegate: Delegate, tuple: InputTuple) => {
         const key = tupleKey(tuple);
         const condition = conditionUpdate(tuple);
         return delegate.upsert({
@@ -290,16 +448,56 @@ export function PrismaAdapter<
           update: condition,
         });
       };
+      // Prisma exposes a provider hint on generated clients. Unknown providers,
+      // unmarked wrappers and delegates without RETURNING use ordered upserts.
+      const provider = (p as { _activeProvider?: unknown })._activeProvider;
       let rows: any[];
-      if (transaction) {
+      if (
+        tuples.length > 1 &&
+        (provider === "postgresql" || provider === "sqlite") &&
+        typeof p.polizyTuple.createManyAndReturn === "function"
+      ) {
+        const run = ({ polizyTuple: model }: { polizyTuple: Delegate }) => {
+          const create = model.createManyAndReturn?.bind(model);
+          if (!create)
+            return upsertInOrder(tuples, (tuple) => upsert(model, tuple));
+          return writeReturning(
+            tuples,
+            (data) =>
+              create({
+                data,
+                ...(provider === "postgresql" && { skipDuplicates: true }),
+                select: tupleFields,
+              }),
+            (tuple) => upsert(model, tuple),
+            // An empty-update Prisma 6/7 upsert reads an existing row with
+            // plain SELECTs. Combine those reads for unchanged Postgres grants.
+            provider === "sqlite"
+              ? { sqlite: model }
+              : {
+                  readConflicts: (keys) =>
+                    model.findMany({
+                      where: { OR: keys },
+                      select: tupleFields,
+                    }),
+                },
+          );
+        };
+        rows = transaction
+          ? await (transaction as unknown as InteractiveTransaction)(
+              run,
+              options?.transactionOptions,
+            )
+          : await run(p);
+      } else if (transaction) {
         rows = await transaction(
           tuples.map((tuple) => upsert(p.polizyTuple, tuple)),
         );
       } else {
         // The caller's transaction provides atomicity.
-        rows = [];
-        for (const tuple of tuples)
-          rows.push(await upsert(p.polizyTuple, tuple));
+        rows = await upsertInOrder(tuples, (tuple) =>
+          upsert(p.polizyTuple, tuple),
+        );
       }
       return rows.map(mapPrismaTupleToStoredTuple) as StoredTuple<S, O>[];
     },
@@ -335,29 +533,6 @@ export function PrismaAdapter<
       const result = await p.polizyTuple.deleteMany({ where });
       return result.count;
     },
-
-    findTuples(
-      filter: Partial<InputTuple<S, O>>,
-      opts?: { limit?: number; offset?: number },
-    ): Promise<StoredTuple<S, O>[]> {
-      return queryTuples<S, O>(p.polizyTuple, filter, opts);
-    },
-
-    findSubjects(
-      object: AnyObject<O>,
-      relation: Relation,
-      opts?: { subjectType?: S },
-    ): Promise<Subject<S>[]> {
-      return querySubjects<S, O>(p.polizyTuple, object, relation, opts);
-    },
-
-    findObjects(
-      subject: Subject<S>,
-      relation: Relation,
-      opts?: { objectType?: O },
-    ): Promise<AnyObject<O>[]> {
-      return queryObjects<S, O>(p.polizyTuple, subject, relation, opts);
-    },
   };
   if (!transaction) return adapter;
 
@@ -384,15 +559,7 @@ export function PrismaAdapter<
         };
       }
       return (transaction as unknown as InteractiveTransaction)(
-        (tx) =>
-          fn({
-            findTuples: (filter, opts) =>
-              queryTuples<S, O>(tx.polizyTuple, filter, opts),
-            findSubjects: (object, relation, opts) =>
-              querySubjects<S, O>(tx.polizyTuple, object, relation, opts),
-            findObjects: (subject, relation, opts) =>
-              queryObjects<S, O>(tx.polizyTuple, subject, relation, opts),
-          }),
+        (tx) => fn(prismaReader<S, O>(tx.polizyTuple)),
         txOpts,
       );
     },
@@ -414,11 +581,17 @@ type OrmCollection = {
       | Record<string, unknown>
       | ((row: any, helpers: { fns: any }) => unknown),
   ): OrmCollection;
+  select(...fields: string[]): OrmCollection;
+  forUpdate(): OrmCollection;
   orderBy(order: (row: any) => unknown): OrmCollection;
   limit(n: number): OrmCollection;
   offset(n: number): OrmCollection;
   all(): PromiseLike<any[]>;
   first(): PromiseLike<any>;
+  createAll?(
+    rows: object[],
+    options: { onConflict: "skip"; conflictOn: string[] },
+  ): PromiseLike<any[]>;
   upsert(input: {
     create: object;
     update: object;
@@ -458,50 +631,58 @@ function ormModel(client: OrmScope, name: string): OrmCollection {
   return model;
 }
 
-async function ormFindTuples<S extends SubjectType, O extends ObjectType>(
-  client: OrmScope,
-  filter: Partial<InputTuple<S, O>>,
-  options?: { limit?: number; offset?: number },
-): Promise<StoredTuple<S, O>[]> {
-  let query = ormModel(client, "PolizyTuple")
-    .where(tupleWhere(filter))
-    .orderBy((t) => t.id.asc());
-  if (options?.offset !== undefined) query = query.offset(options.offset);
-  if (options?.limit !== undefined) query = query.limit(options.limit);
-  const rows = await query.all();
-  return rows.map(mapPrismaTupleToStoredTuple) as StoredTuple<S, O>[];
-}
-
 /** The read surface over a Prisma 8 client or transaction. */
 function ormReader<S extends SubjectType, O extends ObjectType>(
   client: OrmScope,
 ): ReadOnlyStorage<S, O> {
-  // Not on the engine's read path (it derives these from findTuples), so a
-  // filter plus an in-memory dedupe keeps them simple.
-  const unique = <T extends { type: string; id: string }>(items: T[]) => [
-    ...new Map(items.map((i) => [JSON.stringify([i.type, i.id]), i])).values(),
-  ];
+  const model = ormModel(client, "PolizyTuple");
   return {
-    findTuples: (filter, opts) => ormFindTuples<S, O>(client, filter, opts),
-    async findSubjects(object, relation, opts) {
-      const rows = await ormFindTuples<S, O>(client, { object, relation });
-      return unique(
-        rows
-          .filter((t) => t.relation === relation) // tupleWhere skips ""
-          .map((t) => t.subject as Subject<S>)
-          .filter((s) => !opts?.subjectType || s.type === opts.subjectType),
-      );
+    ...endpointReader<S, O>((where, type, id) =>
+      model.where(where).select(type, id).all(),
+    ),
+    async findTuples(filter, options) {
+      if (options?.limit === 0) return [];
+      let query = model.where(tupleWhere(filter)).orderBy((t) => t.id.asc());
+      if (options?.offset !== undefined) query = query.offset(options.offset);
+      if (options?.limit !== undefined) query = query.limit(options.limit);
+      const rows = await query.select(...Object.keys(tupleFields)).all();
+      return rows.map(mapPrismaTupleToStoredTuple<S, O>);
     },
-    async findObjects(subject, relation, opts) {
-      const rows = await ormFindTuples<S, O>(client, { subject, relation });
-      return unique(
-        rows
-          .filter((t) => t.relation === relation) // tupleWhere skips ""
-          .map((t) => t.object)
-          .filter((o) => !opts?.objectType || o.type === opts.objectType),
-      );
+    findTuplesBatch(batch) {
+      return readBatch<S, O>(batch, (ids, relations) => {
+        let query = model
+          .where({ [`${batch.by}Type`]: batch.type })
+          .where((t) => t[`${batch.by}Id`].in(ids));
+        if (relations) query = query.where((t) => t.relation.in(relations));
+        return query
+          .orderBy((t) => t.id.asc())
+          .select(...Object.keys(tupleFields))
+          .all();
+      });
     },
   };
+}
+
+/** Lock in a consistent order when grants overlap across transactions. */
+function lockExistingTuples(model: OrmCollection, keys: TupleKey[]) {
+  return model
+    .where((r, { fns }) =>
+      fns.or(
+        ...keys.map((k) =>
+          fns.and(
+            r.subjectType.eq(k.subjectType),
+            r.subjectId.eq(k.subjectId),
+            r.relation.eq(k.relation),
+            r.objectType.eq(k.objectType),
+            r.objectId.eq(k.objectId),
+          ),
+        ),
+      ),
+    )
+    .orderBy((t) => t.id.asc())
+    .forUpdate()
+    .select(...Object.keys(tupleFields))
+    .all();
 }
 
 function prisma8Adapter<S extends SubjectType, O extends ObjectType>(
@@ -509,36 +690,64 @@ function prisma8Adapter<S extends SubjectType, O extends ObjectType>(
   options?: PrismaAdapterOptions,
 ): StorageAdapter<S, O> {
   const client = prisma as OrmScope;
-  ormModel(client, "PolizyTuple"); // fail fast on a contract without the model
   // Captured once: the adapter's mode cannot change after construction.
   const transaction = isOrmRoot(client)
     ? client.transaction.bind(client)
     : undefined;
   if (!transaction && !isOrmTransaction(client)) cannotWriteAtomically();
-  // On a transaction client, run on the caller's transaction.
+  // Keep the transaction for a single upsert too. Depending on the contract
+  // and runtime an ORM mutation may read its row back in a second statement.
   const atomically = <R>(fn: (scope: OrmScope) => Promise<R>) =>
-    transaction ? transaction(fn) : fn(client);
+    transaction
+      ? transaction(
+          fn,
+          options?.transactionOptions?.timeout !== undefined
+            ? { timeout: options.transactionOptions.timeout }
+            : undefined,
+        )
+      : fn(client);
 
   const adapter: StorageAdapter<S, O> = {
     ...ormReader<S, O>(client),
 
     async write(tuples: InputTuple<S, O>[]): Promise<StoredTuple<S, O>[]> {
-      // Prisma 8 has no batch `$transaction([...])`: upsert in sequence,
-      // atomically, preserving input order.
+      if (!tuples.length) return [];
       const rows = await atomically(async (scope) => {
-        const out: any[] = [];
-        for (const tuple of tuples) {
+        const model = ormModel(scope, "PolizyTuple");
+        const upsert = (tuple: InputTuple) => {
           const key = tupleKey(tuple);
           const condition = conditionUpdate(tuple);
-          out.push(
-            await ormModel(scope, "PolizyTuple").upsert({
-              create: { ...key, ...condition },
-              update: condition,
-              conflictOn: key,
-            }),
+          return model.upsert({
+            create: { ...key, ...condition },
+            update: condition,
+            conflictOn: key,
+          });
+        };
+        const create = model.createAll?.bind(model);
+        if (create && tuples.length > 1) {
+          return writeReturning(
+            tuples,
+            (data) =>
+              create(data, {
+                onConflict: "skip",
+                conflictOn: [
+                  "subjectType",
+                  "subjectId",
+                  "relation",
+                  "objectType",
+                  "objectId",
+                ],
+              }),
+            upsert,
+            {
+              readConflicts:
+                typeof model.forUpdate === "function"
+                  ? (keys) => lockExistingTuples(model, keys)
+                  : undefined,
+            },
           );
         }
-        return out;
+        return upsertInOrder(tuples, upsert);
       });
       return rows.map(mapPrismaTupleToStoredTuple) as StoredTuple<S, O>[];
     },
@@ -601,6 +810,8 @@ type PrismaRoleClientLike = {
   };
 };
 
+const roleFields = { tenant: true, key: true, label: true, actions: true };
+
 /** Coerce a stored JSON `actions` column back into a string[]. */
 function reviveActions(raw: unknown): string[] {
   return Array.isArray(raw)
@@ -639,6 +850,7 @@ export function PrismaRoleCatalog(
   return {
     async upsert(record: RoleCatalogRecord): Promise<void> {
       await p.polizyRole.upsert({
+        select: { key: true },
         where: { tenant_key: { tenant: record.tenant, key: record.key } },
         create: {
           tenant: record.tenant,
@@ -657,12 +869,14 @@ export function PrismaRoleCatalog(
     },
     async get(tenant: string, key: string): Promise<RoleCatalogRecord | null> {
       const row = await p.polizyRole.findUnique({
+        select: roleFields,
         where: { tenant_key: { tenant, key } },
       });
       return row ? mapRoleRecord(row) : null;
     },
     async list(tenant: string): Promise<RoleCatalogRecord[]> {
       const rows = await p.polizyRole.findMany({
+        select: roleFields,
         where: { tenant },
         orderBy: { key: "asc" },
       });
@@ -678,23 +892,29 @@ function prisma8RoleCatalog(client: OrmScope): RoleCatalogStore {
     async upsert(record: RoleCatalogRecord): Promise<void> {
       const key = { tenant: record.tenant, key: record.key };
       const fields = { label: record.label ?? null, actions: record.actions };
-      await roles().upsert({
-        create: { ...key, ...fields },
-        update: fields,
-        conflictOn: key,
-      });
+      await roles()
+        .select("key")
+        .upsert({
+          create: { ...key, ...fields },
+          update: fields,
+          conflictOn: key,
+        });
     },
     async remove(tenant: string, key: string): Promise<void> {
       await roles().where({ tenant, key }).deleteAndCount();
     },
     async get(tenant: string, key: string): Promise<RoleCatalogRecord | null> {
-      const row = await roles().where({ tenant, key }).first();
+      const row = await roles()
+        .where({ tenant, key })
+        .select(...Object.keys(roleFields))
+        .first();
       return row ? mapRoleRecord(row) : null;
     },
     async list(tenant: string): Promise<RoleCatalogRecord[]> {
       const rows = await roles()
         .where({ tenant })
         .orderBy((r) => r.key.asc())
+        .select(...Object.keys(roleFields))
         .all();
       return rows.map(mapRoleRecord);
     },

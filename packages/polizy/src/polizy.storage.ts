@@ -8,6 +8,14 @@ import type {
   SubjectType,
 } from "./types";
 
+/** Several bare `{ type, id }` lookups sharing a side, type and optional set of relations. */
+export type TupleBatch = {
+  by: "subject" | "object";
+  type: string;
+  ids: readonly string[];
+  relations?: readonly Relation[];
+};
+
 export interface StorageAdapter<
   S extends SubjectType = SubjectType,
   O extends ObjectType = ObjectType,
@@ -20,7 +28,7 @@ export interface StorageAdapter<
   /**
    * Writes tuples to storage, idempotently. A tuple is identified by its
    * (subject, relation, object) triple: writing one that already exists updates
-   * its condition rather than creating a duplicate. Returns the stored tuples
+   * its condition if supplied. Omission preserves the existing condition. Returns the stored tuples
    * (with ids) in the same order as the input.
    * @param tuples An array of tuples to write (without IDs).
    */
@@ -52,6 +60,14 @@ export interface StorageAdapter<
     filter: Partial<InputTuple<S, O>>,
     options?: { limit?: number; offset?: number },
   ): Promise<StoredTuple<S, O>[]>;
+  /**
+   * Optional set-based read for concurrent cache misses. Return the union of
+   * findTuples for distinct IDs and specified relations (omit for all).
+   * Preserve each ID's stable order, tuple IDs and conditions. Empty IDs
+   * or relations return []. The engine sends up to 256 IDs per call.
+   * Provide it on snapshot readers too, using the same transaction.
+   */
+  findTuplesBatch?(query: TupleBatch): Promise<StoredTuple<S, O>[]>;
   /** Finds subjects with a specific relation TO an object (e.g., members of a group). */
   findSubjects(
     object: AnyObject<O>,
@@ -81,4 +97,7 @@ export interface StorageAdapter<
 export type ReadOnlyStorage<
   S extends SubjectType = SubjectType,
   O extends ObjectType = ObjectType,
-> = Pick<StorageAdapter<S, O>, "findTuples" | "findSubjects" | "findObjects">;
+> = Pick<
+  StorageAdapter<S, O>,
+  "findTuples" | "findTuplesBatch" | "findSubjects" | "findObjects"
+>;
