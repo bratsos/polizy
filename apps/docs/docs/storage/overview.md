@@ -30,15 +30,15 @@ The `InMemoryStorageAdapter` stores all tuples in a local JavaScript map.
 
 * **Best for:** Local development, unit testing, and learning the library.
 * **Caveat:** All data is lost when your application or test process restarts.
-* **Reference Safety:** Returns live references into its internal store. You should treat returned results as immutable. If you require an isolated, safe copy of the data, use `withSnapshot`.
+* **Reference Safety:** Treat tuples and nested conditions as immutable, including inside `withSnapshot`. A snapshot isolates adapter writes but shares object references.
 * **Import path:** `import { InMemoryStorageAdapter } from "polizy"`
 
 ### 2. Prisma Storage (`PrismaStorageAdapter`)
 
-The `PrismaStorageAdapter` persists tuples to your database using your existing Prisma client setup.
+The `PrismaStorageAdapter` persists tuples to your database through your Prisma client.
 
 * **Best for:** Production applications, serverless deployments, and persistent state.
-* **Caveat:** Requires `@prisma/client` as a peer dependency and a dedicated `PolizyTuple` model in your database schema.
+* **Caveat:** Define a dedicated `PolizyTuple` model. Use `@prisma/client` for Prisma 6 or 7 and `@prisma/orm-postgres` for Prisma 8.
 * **Import path:** `import { PrismaStorageAdapter } from "polizy/prisma-storage"`
 
 ---
@@ -59,6 +59,6 @@ When writing a custom adapter, you can import and run the published test suite f
 
 Explore the following guides to configure and customize your storage layer:
 
-* **[Prisma Storage](./prisma.md)** — Set up the Prisma storage adapter, define the database schema, and run migrations.
+* **[Prisma Storage](./prisma.md)** — Set up the Prisma storage adapter, define the database schema, and choose indexes.
 * **[Writing a Custom Adapter](./custom-adapter.md)** — Implement the custom storage adapter contract and run contract tests.
 * **[StorageAdapter Reference](./adapter-reference.md)** — Reference tables for the storage interface methods and model requirements.

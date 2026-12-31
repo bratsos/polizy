@@ -1,6 +1,6 @@
 ---
 name: polizy-troubleshooting
-description: Debug and fix polizy authorization issues. Use when permission checks fail unexpectedly, errors occur, or authorization behavior is confusing. Covers check algorithm, common issues, and anti-patterns.
+description: Debug and fix polizy authorization issues. Use when permission checks fail unexpectedly, queries are slow, storage calls multiply, errors occur, or authorization behavior is confusing. Covers check algorithm, common issues, and anti-patterns.
 license: MIT
 metadata:
   author: bratsos
@@ -10,7 +10,7 @@ metadata:
 
 # Polizy Troubleshooting
 
-Debug authorization issues when things don't work as expected.
+For slow calls or N+1 queries, start with the [performance playbook](../polizy-storage/references/PERFORMANCE.md). Measure actual statements and rows for one item and a page. For unexpected decisions, start with `explain` and the same trusted context.
 
 ## When to Apply
 
@@ -133,8 +133,7 @@ relations: {
 
 ### 2b. Ambiguous Group / Hierarchy Relation
 
-**Symptom:** `addMember()`/`setParent()` throws when the schema has **more than
-one** group or hierarchy relation.
+**Symptom:** `addMember()`/`setParent()` throws when there are multiple eligible group or hierarchy relations and no default is set.
 
 ```typescript
 relations: {
@@ -147,9 +146,7 @@ await authz.addMember({ member: alice, group: team });
 //              specify which via 'as'.
 ```
 
-**Fix:** Pass `as` to disambiguate (required on `addMember`, `removeMember`,
-`setParent`, `removeParent`). With exactly one relation of that kind, `as` is
-inferred and can be omitted.
+**Fix:** Pass `as` or configure `defaultGroupRelation` or `defaultHierarchyRelation`. Otherwise polizy infers a single eligible relation.
 
 ```typescript
 await authz.addMember({ member: alice, group: team, as: "member" });
@@ -207,10 +204,8 @@ await authz.addMember({ member: alice, group: team });
 **Symptom:** `check()` **throws** `MaxDepthExceededError` on a deep group or
 hierarchy chain.
 
-In 0.3.0 the default is `maxDepthBehavior: "throw"` and `defaultCheckDepth: 20`
-(was a silent `false` at depth 10 in 0.2.x and earlier). Throwing is intentional — a chain
-that long usually signals a data problem (e.g. an accidental cycle the cycle
-guard didn't short-circuit into a clean result, or genuinely over-nested groups).
+The defaults are `maxDepthBehavior: "throw"` and `defaultCheckDepth: 20`.
+Inspect cycles and deeply nested groups before increasing the limit.
 
 **Inspect the failure:**
 
@@ -233,7 +228,7 @@ try {
 // a) The chain is legitimately long — raise the limit.
 const authz = new AuthSystem({ storage, schema, defaultCheckDepth: 40 });
 
-// b) You want the old silent-deny behavior instead of a throw.
+// b) Deny paths that exceed the depth limit.
 const authz = new AuthSystem({ storage, schema, maxDepthBehavior: "deny" });
 
 // c) Best: flatten the data so chains stay short (2-3 hops).
@@ -269,16 +264,14 @@ for (const tuple of tuples) {
   `context` to `check()` — a missing/mismatched context value fails closed (denies).
   See COMMON-ISSUES Issue 11.
 
-> On 0.2.x and earlier, time conditions stored via the Prisma adapter round-tripped as
-> strings and made `check()` **throw**. That is fixed in 0.3.0 (dates are
-> revived). If you previously avoided conditions on Prisma, re-check on 0.3.0.
+> Prisma revives condition dates on read. Check stored timestamps and time zones. An invalid date makes the grant ineffective.
 
 ### 7. Temporary Grant Replaced a Standing Grant
 
 **Symptom:** You granted a permanent `viewer`, then later granted a time-boxed
 `viewer` with `when`. When the time box expires, the user loses access entirely.
 
-**Cause:** `allow()` is idempotent on `(subject, relation, object)` in 0.3.0.
+**Cause:** `allow()` is idempotent on `(subject, relation, object)`.
 Re-granting the *same* triple updates its condition instead of adding a second
 tuple — the temporary `when` overwrote the standing grant.
 
@@ -298,7 +291,7 @@ await authz.allow({ who: alice, toBe: "temp_viewer", onWhat: doc,
 
 When `temp_viewer` expires, the standing `viewer` tuple is untouched.
 
-### 8. Runtime Roles (0.5.0)
+### 8. Runtime Roles
 
 Issues specific to `withRoleScaffold` + `RoleRegistry` (runtime custom roles).
 Roles are pure tuples — `user --assignee(group)--> role --cap_<action>(direct)-->
@@ -308,10 +301,11 @@ relation per grantable action.
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `addMember`/`assignRole` throws `SchemaError: Schema declares multiple 'group' relations` after `withRoleScaffold` | The scaffold added the reserved `assignee` group relation, so a schema that previously had exactly one group relation now has two and group inference is ambiguous | Set `defaultGroupRelation: "member"` (your real group) in the `AuthSystem` config; the scaffold's `assignee` is auto-excluded from inference, and `RoleRegistry` always passes `as: "assignee"` itself |
+| `addMember` reports multiple group relations | Check for multiple eligible groups. The scaffold excludes `assignee` from inference and `RoleRegistry` passes it explicitly. | Pass `as` or set `defaultGroupRelation` for the ordinary group. |
 | A custom role grants nothing | A per-resource action needs `hierarchyPropagation` **and** the resource parented to the tenant for the workspace-scoped `cap_<action>` to flow down; otherwise the cap sits only on the tenant/workspace object | Add `hierarchyPropagation` for the action and `setParent` the resource under the tenant, **or** `check()` the tenant/workspace object directly. Also confirm the role NAME has no typo — an unknown role resolves to a role with no caps and fails closed |
-| `listSubjects`/`listAccessibleObjects` slow on large datasets | Only schemas with `fieldLevelObjects` fall back to the gather-then-confirm path. For schemas without `fieldLevelObjects`, `listSubjects` uses reverse expansion and `listAccessibleObjects` uses single-pass forward derivation—making them output-linear with no per-candidate check in both `maxDepthBehavior` modes (though throw mode raises `MaxDepthExceededError` if the relevant subgraph exceeds the depth cap). Slow queries can also happen if the storage adapter indexes are missing. | Verify your store indexes the query paths (e.g., `PolizyTuple` indexes). If using `fieldLevelObjects`, narrow with `ofType`/`canThey`, paginate, or cache. Use `preload: true` for remote stores to fetch once and resolve in memory. |
-| `check()`/`explain()` slow for one particular subject (a user who owns thousands of objects) and the storage log shows `WHERE subjectType = ? AND subjectId = ?` with no relation/object filter | polizy < 0.6.1 loaded the subject's whole tuple set on every read pass. Since 0.6.1 direct-grant reads are keyed on the checked object and membership reads on subject + group relation, so a subject's unrelated tuples are never read. | Upgrade to 0.6.1+. If a specific *object* is slow instead, it has a very large ACL of individually named subjects — grant that audience through a group. |
+| Slow listings | A page can still traverse a large graph. Fields can require candidate verification and wildcards can broaden reads. | For known IDs, use `checkMany`. Verify both index directions. Benchmark preload only if all visible tuples fit comfortably. |
+| One SQL call per row | Independent checks or a wrapper missing batch support | Use `checkMany` and expose optional `findTuplesBatch` on storage and snapshot readers. |
+| Slow `check()` or `explain()` | A custom adapter may be dropping filters, or the resource may have a large audience. | Check that grant reads use object and relation filters and membership reads use subject and group relations. Consider a shared group when grants and revocations follow group membership. |
 
 > `explain()` works through roles too: a granting path surfaces the
 > `assignee` group hop into the role, then the `cap_<action>` edge (direct or via
@@ -323,96 +317,24 @@ relation per grantable action.
 
 ## Debugging Techniques
 
-### 1. List All Tuples for Subject
+### 1. Inspect a bounded page
 
 ```typescript
-const tuples = await authz.listTuples({
-  subject: { type: "user", id: "alice" },
-});
-
-console.log("Alice's permissions:");
-for (const tuple of tuples) {
-  console.log(`  ${tuple.relation} on ${tuple.object.type}:${tuple.object.id}`);
-}
+const memberships = await authz.listTuples(
+  { subject: { type: "user", id: "alice" }, relation: "member" },
+  { limit: 50, offset: 0 },
+);
+const grants = await authz.listTuples(
+  { object: { type: "document", id: "doc1" }, relation: "viewer" },
+  { limit: 50, offset: 0 },
+);
 ```
 
-### 2. List All Tuples for Object
+These are raw rows. Check conditions, other relations and additional pages before drawing conclusions. To follow a granting path use `explain`. Manually querying each group adds N+1 reads and following only the first parent can miss valid paths or loop forever. Redact identifiers and predicates in logs.
 
-```typescript
-const tuples = await authz.listTuples({
-  object: { type: "document", id: "doc1" },
-});
+### 2. Enable Logging
 
-console.log("Permissions on doc1:");
-for (const tuple of tuples) {
-  console.log(`  ${tuple.subject.type}:${tuple.subject.id} is ${tuple.relation}`);
-}
-```
-
-### 3. Trace Group Membership
-
-```typescript
-async function traceGroupPath(userId: string) {
-  const user = { type: "user", id: userId };
-  const groups: string[] = [];
-
-  const directMemberships = await authz.listTuples({
-    subject: user,
-    relation: "member",
-  });
-
-  for (const tuple of directMemberships) {
-    groups.push(`${tuple.object.type}:${tuple.object.id}`);
-
-    // Check nested groups
-    const nestedMemberships = await authz.listTuples({
-      subject: tuple.object,
-      relation: "member",
-    });
-
-    for (const nested of nestedMemberships) {
-      groups.push(`  → ${nested.object.type}:${nested.object.id}`);
-    }
-  }
-
-  return groups;
-}
-
-console.log("Group path:", await traceGroupPath("alice"));
-```
-
-### 4. Trace Hierarchy Path
-
-```typescript
-async function traceHierarchyPath(objectType: string, objectId: string) {
-  const path: string[] = [`${objectType}:${objectId}`];
-  let current = { type: objectType, id: objectId };
-
-  while (true) {
-    const parentTuples = await authz.listTuples({
-      subject: current,
-      relation: "parent",
-    });
-
-    if (parentTuples.length === 0) break;
-
-    const parent = parentTuples[0].object;
-    path.push(`${parent.type}:${parent.id}`);
-    current = parent;
-  }
-
-  return path;
-}
-
-console.log("Hierarchy:", await traceHierarchyPath("document", "doc1"));
-// ["document:doc1", "folder:subfolder", "folder:root"]
-```
-
-### 5. Enable Logging
-
-**0.3.0 writes nothing to `console` by default.** If your old debugging relied on
-polizy printing depth/empty-filter warnings, those are gone — pass a `logger` to
-surface them.
+Polizy is silent by default. Supply a `logger` to inspect depth and empty-filter warnings.
 
 ```typescript
 const debugLog: string[] = [];
@@ -434,7 +356,7 @@ const authz = new AuthSystem({
 //  - disallowAllMatching is called with an empty filter (deletes nothing)
 ```
 
-### 6. Explain a Decision
+### 3. Explain a Decision
 
 Skip manual tracing — let the engine produce the path:
 
@@ -458,7 +380,7 @@ All errors extend `PolizyError`; import the specific classes from `"polizy"`.
 | `SchemaError: Relation 'X' is not defined in the schema.` | `allow`/`writeTuple` with an undefined relation | Add relation to `relations` |
 | `SchemaError: Schema does not define any relation with type 'group'.` | `addMember` with no group relation | Add `member: { type: "group" }` |
 | `SchemaError: Schema does not define any relation with type 'hierarchy'.` | `setParent` with no hierarchy relation | Add `parent: { type: "hierarchy" }` |
-| `SchemaError: Schema declares multiple 'group'/'hierarchy' relations (...); specify which via 'as'.` | >1 group/hierarchy relation, `as` omitted | Pass `as: "<relation>"` |
+| `SchemaError: Schema declares multiple 'group'/'hierarchy' relations (...); specify which via 'as'.` | Several eligible relations, no default and `as` omitted | Pass `as: "<relation>"` |
 | `SchemaError` from `defineSchema` | Action maps to an undefined relation, or `hierarchyPropagation` references an undefined action | Fix the dangling reference |
 | `SchemaError: Invalid field id '...'` | Empty base or field around the separator on a field-enabled type | Use `base#field` with both non-empty |
 | `SchemaError: Tenant id cannot contain "/"` | Tenant id contains a slash during role mapping (`roleRef` or `defineRole`) | Ensure tenant ids avoid `/` |
@@ -466,7 +388,7 @@ All errors extend `PolizyError`; import the specific classes from `"polizy"`.
 | `NotAuthorizedError` | `checkOrThrow` denied | Expected — catch it and return 403 |
 | `ConfigurationError: Storage adapter is required.` | Missing `storage` | Provide storage in constructor |
 | `ConfigurationError: Authorization schema is required.` | Missing `schema` | Provide schema in constructor |
-| `StorageError` | Adapter operation failed (e.g. Prisma DB error) | Inspect `.cause`; check DB/migration |
+| `StorageError` | Adapter operation failed (e.g. Prisma DB error) | Inspect `.cause` and check the database schema |
 
 ### Diagnosing incomplete subject lists
 
@@ -474,7 +396,7 @@ With `maxDepthBehavior: "throw"` (the default), `listSubjects`, `countSubjects` 
 
 Check the action mapping and the shortest valid path. Group and hierarchy edges share the depth budget. A shorter route to a nested group can bring its members back within the limit.
 
-### Diagnosing denials after upgrading to 0.8
+### Diagnosing denials with attribute conditions
 
 Every segment of a context path must be an own property. A missing value denies access even for `ne` and `nin`. For `ne`, the two values must have the same JSON scalar type. For `nin`, every entry must be a JSON scalar and a nonempty list must contain at least one entry of the context value's type. An empty exclusion list accepts any present JSON scalar.
 
@@ -490,7 +412,7 @@ See [ANTI-PATTERNS.md](references/ANTI-PATTERNS.md) for detailed explanations:
 4. **Checking after action** - Check before
 5. **Not handling authorization errors** - Show feedback
 6. **Expecting deny tuples** - The model is grants-only; revoke or narrow scope
-7. **`#` in ids without `fieldLevelObjects`** - Field ids are opt-in in 0.3.0
+7. **`#` in ids without `fieldLevelObjects`** - Field ids are opt-in
 8. **One relation for temp + standing access** - `allow()` is idempotent; use distinct relations
 
 ## References

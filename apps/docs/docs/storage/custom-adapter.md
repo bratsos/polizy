@@ -13,7 +13,7 @@ A custom adapter is simply an object or class that implements the `StorageAdapte
 
 ## The Adapter Interface
 
-A storage adapter must implement five core methods and can optionally implement a sixth for snapshot consistency. 
+A storage adapter must implement five core methods and can optionally support batch reads and snapshots.
 
 Here is a skeleton implementation:
 
@@ -25,7 +25,8 @@ import type {
   Subject, 
   AnyObject, 
   Relation, 
-  ReadOnlyStorage 
+  TupleBatch,
+  ReadOnlyStorage
 } from "polizy";
 
 export class MyCustomStorageAdapter implements StorageAdapter {
@@ -64,6 +65,12 @@ export class MyCustomStorageAdapter implements StorageAdapter {
     // Implement pagination with limit and offset if provided.
   }
 
+  // Optional. Use the same transaction and row decoder as findTuples.
+  async findTuplesBatch(query: TupleBatch): Promise<StoredTuple[]> {
+    if (!query.ids.length || query.relations?.length === 0) return [];
+    // Fetch matching rows for all distinct IDs in one bounded query.
+  }
+
   /**
    * Finds all subjects that have a specific relation to a given object.
    * Useful for finding e.g., "all members of the group 'admin'".
@@ -92,7 +99,7 @@ export class MyCustomStorageAdapter implements StorageAdapter {
    * Optional: Run queries inside a consistent, point-in-time snapshot.
    * If omitted, strong-consistency checks fall back to live reads.
    */
-  async withSnapshot?<T>(
+  async withSnapshot<T>(
     fn: (reader: ReadOnlyStorage) => Promise<T>
   ): Promise<T> {
     // Wrap execution of fn inside a read-only snapshot or repeatable-read transaction
@@ -110,11 +117,9 @@ The `StorageAdapter` interface also carries an optional `@internal` phantom `_ty
 
 ## How the Engine Calls Your Adapter
 
-The polizy execution engine reads storage **only through `findTuples`**. It never calls `findSubjects` or `findObjects` on your adapter (both methods remain part of the `StorageAdapter` interface and are verified by the shared test suite).
+Authorization reads use `findTuples` and, where available, `findTuplesBatch`. The engine derives subjects and objects from these tuples. Your adapter must still implement `findSubjects` and `findObjects` for callers of the storage interface. Writes use `write` and `delete`. Strong reads use `withSnapshot` when available.
 
-Writes call `write` and `delete`. Strong-consistency reads call `withSnapshot` when present.
-
-The engine sends `findTuples` only these five filter shapes:
+Common `findTuples` filters include
 
 * `{ object }`
 * `{ subject, relation }`
@@ -122,7 +127,30 @@ The engine sends `findTuples` only these five filter shapes:
 * `{ relation }`
 * `{}` (used by `preload: true`)
 
-`listTuples` passes the caller's filter plus `limit` and `offset`.
+For non-array relations, `listTuples` passes filters and pagination to `findTuples`. [Relation arrays](./adapter-reference.md) use batch reads or local filtering. Apply all predicates before pagination. Order deterministically by a unique tie-breaker such as tuple ID.
+
+### Batch lookups
+
+When wrapping an adapter, check which methods the wrapper inherits. Spreading
+the base adapter and overriding only `findTuples` can bypass tenant restrictions
+or logging on batch reads. Apply the same rules to `findTuplesBatch` and snapshot
+readers, or omit the optional batch method until it is safe to expose.
+
+Implement `findTuplesBatch(query: TupleBatch)` to consolidate compatible reads, including `checkMany` on a page. The engine can request up to 256 bare IDs of a single type and side. For example, a batch with `by: "object"`, `type: "document"`, `ids: ["a", "b"]` and `relations: ["viewer", "owner"]` matches both documents and either relation. This is the corresponding PostgreSQL query shape.
+
+```sql
+SELECT "id", "subjectType", "subjectId", "relation", "objectType", "objectId", "condition"
+FROM "PolizyTuple"
+WHERE "objectType" = $1 AND "objectId" = ANY($2::text[])
+  AND "relation" = ANY($3::text[])
+ORDER BY "id";
+```
+
+- Bind values and keep the same tenant restrictions as `findTuples`. For `by: "subject"`, select by subject type and IDs. Return all matching tuples, including wildcard subjects.
+- Omit the relation clause when `relations` is undefined. Return `[]` for an empty ID or relation array. Repeated keys must not duplicate rows.
+- Match the equivalent individual reads, including IDs, conditions and stable order within each ID. Avoid per-ID limits or an overall page limit. Split oversized parameter lists to fit the backend.
+- Expose the method on the snapshot reader using its transaction too. Adapters without it keep working through `findTuples`. Test a mix of repeated, missing and cross-type IDs against the fallback.
+
 
 ---
 
@@ -133,8 +161,8 @@ When implementing these methods, your adapter must adhere to the following contr
 ### 1. Write Idempotency
 When writing a tuple, it is identified by its unique `(subject, relation, object)` triple. If you call `write()` with a tuple that already exists in the database:
 - **Do not** insert a duplicate row.
-- **Do** update its `condition` (if provided). If the new tuple does not specify a condition, leave the existing condition untouched.
-- Return the resulting tuples with their database-generated unique `id` strings in the same order as they were input.
+- **Do** update its `condition` (if provided). If the new tuple does not specify a condition, preserve the stored condition.
+- Return stored tuples with stable IDs in input order. Use a transaction for the batch. If the backend returns rows in arbitrary order, match them by the full identity. Preserve sequential update semantics for repeated keys and omitted conditions.
 
 ### 2. Delete Filtering
 The `delete` method receives an object with optional parameters `who`, `was`, and `onWhat`. You must evaluate the filter using a logical **AND**:
@@ -161,27 +189,9 @@ If your database supports repeatable reads or snapshot isolation (like PostgreSQ
 ### 4. Find Tuples Condition Filtering
 When filtering tuples via `findTuples()`, if the `condition` key is explicitly present in the query object but its value is `undefined` (e.g., `{ subject: ..., condition: undefined }`), the adapter must apply **no** condition constraint. This means it must return matching tuples both with and without conditions, rather than filtering to only tuples where the condition is null.
 
-### 5. Index both hot read paths (required for performance)
+### 5. Index both directions
 
-polizy reads tuples through `findTuples` with subject-anchored (`{ subject, relation }`, `{ subject }`) and object-anchored (`{ object }`) filters. **Both paths must be indexed** or checks and list operations degrade to full table scans at scale:
-
-- **Subject-anchored:** `(subjectType, subjectId, relation)` serves `{ subject, relation }` and `{ subject }` lookups (group membership, hierarchy hops, and `listAccessibleObjects`).
-- **Object-anchored:** `(objectType, objectId, relation)` serves `{ object }` lookups (direct grants, reverse expansion, `listSubjects`, and `listAccessibleObjects` gather).
-
-A common mistake is to rely on a single `UNIQUE (subjectType, subjectId, relation, objectType, objectId)` constraint: its left prefix serves subject-anchored reads, but object-anchored reads are **not** a prefix of it, so they fall back to a full scan. Add both indexes explicitly (the bundled Prisma adapter ships both):
-
-```sql
-CREATE INDEX polizy_tuple_subject_idx ON polizy_tuple (subject_type, subject_id, relation);
-CREATE INDEX polizy_tuple_object_idx  ON polizy_tuple (object_type, object_id, relation);
-```
-
-:::tip[Measured impact]
-
-On a ~35k-tuple dataset, adding the object index alone took direct `listSubjects`
-from ~9.7s to ~1.2s (~8×) and `listAccessibleObjects` from ~4.3s to ~0.4s (~10×) —
-before any other optimization. See [Performance](../performance/overview.md).
-
-:::
+The compound unique key beginning with `(subjectType, subjectId, relation)` supports membership and parent lookups. Also provide `(objectType, objectId, relation)` for grants and reverse expansion. For relation-only lookups and ordered pages, the Prisma models include `(relation, id)`. Verify plans on the actual backend. Each additional index adds write and storage cost. See [index design](./adapter-reference.md#key-specifications).
 
 ---
 
@@ -198,7 +208,7 @@ The test suite exports:
 The context shape is:
 ```ts
 export interface StorageAdapterTestContext {
-  getAdapter: () => Promise<StorageAdapter>;
+  getAdapter: () => Promise<StorageAdapter<TestSubject, TestObject>>;
   cleanup?: () => Promise<void>;
 }
 ```
@@ -219,15 +229,13 @@ defineStorageAdapterTestSuite("MyCustomStorageAdapter", {
 });
 ```
 
-The 0.8 suite checks that deleting a self-link leaves other outgoing links intact. For example, removing `g → g` must preserve `g → other`, even if both links use the same relation. Repeating the removal should return zero.
+The suite covers these adapter behaviors.
+
+* Writes return tuples in input order, including intermediate results for repeated keys.
+* Conditions round-trip with `validSince`, `validUntil` and `attributes`. Rewriting a tuple without a condition preserves the stored condition.
+* Removing a self-link such as `g → g` preserves `g → other`, even with the same relation. Repeating the removal returns zero.
+* `findTuples({})` returns every stored tuple. Pagination with `limit` and `offset` is stable and complete.
+* `findSubjects` and `findObjects` work with and without type filters.
+* When implemented, `withSnapshot` sees written tuples and `findTuplesBatch` agrees with ordered single-key reads on live and snapshot readers.
 
 If you decode conditions from JSON, preserve invalid restrictions so the engine denies the tuple. Dropping malformed `attributes` or an invalid time limit can turn a restricted grant into an unconditional one.
-
-The suite also checks the contracts added in 0.7.0.
-
-* Full `condition` round-trip (`validSince`, `validUntil`, and `attributes`).
-* Re-writing an existing tuple without a `condition` preserves its existing condition.
-* Stable and complete `limit` and `offset` pagination.
-* `findTuples({})` returns every stored tuple.
-* `findSubjects` and `findObjects` both with and without a type filter.
-* `withSnapshot` (run only if implemented on the adapter) sees written tuples.

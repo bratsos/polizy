@@ -1,41 +1,21 @@
-# Website
+# polizy documentation
 
-This website is built using [Docusaurus](https://docusaurus.io/), a modern static website generator.
-
-## Installation
+Run the Docusaurus site from the repository root.
 
 ```bash
-yarn
+pnpm install --frozen-lockfile
+pnpm --filter polizy-docs start
 ```
 
-## Local Development
+Edit the guides in `apps/docs/docs/`. The sidebar uses category metadata and each page's `sidebar_position`. Keep public guides focused on the supported APIs and recommended usage.
+
+TypeDoc generates `apps/docs/docs/api/` from the library's TypeScript sources. Edit the exported declarations and their JSDoc in `packages/polizy/src/` to change the API reference.
+
+## Check the site
 
 ```bash
-yarn start
+pnpm --filter polizy-docs typecheck
+pnpm --filter polizy-docs build
 ```
 
-This command starts a local development server and opens up a browser window. Most changes are reflected live without having to restart the server.
-
-## Build
-
-```bash
-yarn build
-```
-
-This command generates static content into the `build` directory and can be served using any static contents hosting service.
-
-## Deployment
-
-Using SSH:
-
-```bash
-USE_SSH=true yarn deploy
-```
-
-Not using SSH:
-
-```bash
-GIT_USER=<Your GitHub username> yarn deploy
-```
-
-If you are using GitHub pages for hosting, this command is a convenient way to build the website and push to the `gh-pages` branch.
+The production build checks internal links and writes the site to `apps/docs/build/`.

@@ -26,7 +26,7 @@ await authz.check({ who: { type: "user", id: "alice" }, canThey: "edit", onWhat:
 * **Groups & hierarchy.** First-class nested groups and parent/child propagation (folders → files), with support for **multiple** group and hierarchy relations.
 * **Conditions (time + ABAC).** Grants can be time-boxed (`validUntil`) and/or gated on attribute predicates evaluated against a per-check `context`.
 * **Pluggable storage.** Ships an in-memory adapter (tests/dev) and a Prisma adapter (production). Both honor an identical, contract-tested behavior.
-* **Fail-closed.** Unknown actions, exceeded depth, and malformed conditions deny rather than leak.
+* **Fail-closed.** Unknown actions and malformed conditions cannot grant access. By default, exceeding the check depth throws `MaxDepthExceededError`.
 
 ## Installation
 
@@ -79,8 +79,8 @@ const schema = defineSchema({
     edit: ["edit"],
   },
 
-  // Opt in to field-level identifiers (see "Field-level permissions").
-  fieldLevelObjects: ["document"],
+  // Uncomment only for base-to-field inheritance (see "Field-level permissions").
+  // fieldLevelObjects: ["document"],
   // fieldSeparator defaults to "#"
 });
 ```
@@ -112,7 +112,7 @@ await prisma.$transaction(async (tx) => {
 });
 ```
 
-> `PrismaStorageAdapter` is a **factory function**, not a class — call it, don't `new` it. `PrismaAdapter` is the same function under its original name. For Prisma 7, Prisma 8 (`contract.prisma` + `Jsonb`), and transaction-client details, see [the Prisma storage guide](https://polizy.dev/storage/prisma).
+> `PrismaStorageAdapter` and `PrismaAdapter` name the same factory function. Call it as `PrismaAdapter(prisma)` or `PrismaAdapter(tx)`. For Prisma 7, Prisma 8 (`contract.prisma` + `Jsonb`), and transaction-client details, see [the Prisma storage guide](https://polizy.dev/storage/prisma).
 
 Add a model to your `schema.prisma` (Prisma 6/7). The unique constraint is **required** — it makes grants idempotent:
 
@@ -127,12 +127,12 @@ model PolizyTuple {
   condition   Json?
 
   @@unique([subjectType, subjectId, relation, objectType, objectId])
-  @@index([subjectType, subjectId, relation])
   @@index([objectType, objectId, relation])
+  @@index([relation, id])
 }
 ```
 
-Run `prisma generate` (and `prisma migrate`/`db push`) so the client knows the compound unique key.
+The unique key supports subject lookups. The reverse index supports object grants and membership traversal. Use the relation index for selective relation-wide reads and ordered pages. Measure query plans and write costs with representative data.
 
 ## 3. Create the AuthSystem
 
@@ -168,7 +168,7 @@ await authz.allowMany([
   { who: { type: "user", id: "dave" },  toBe: "editor", onWhat: { type: "document", id: "doc1" } },
 ]);
 
-// Groups (use `as` only when the schema has more than one group relation)
+// Groups (pass `as` when the relation is ambiguous and no default is set)
 await authz.addMember({ member: { type: "user", id: "carol" }, group: { type: "team", id: "alpha" } });
 await authz.removeMember({ member: { type: "user", id: "carol" }, group: { type: "team", id: "alpha" } });
 
@@ -178,11 +178,11 @@ await authz.removeParent({ child: { type: "document", id: "doc2" }, parent: { ty
 
 // Revoke
 await authz.disallowAllMatching({ who: { type: "user", id: "alice" }, was: "owner", onWhat: { type: "document", id: "doc1" } }); // one tuple
-await authz.disallowAllMatching({ onWhat: { type: "document", id: "doc1" } }); // everything touching doc1 (e.g. on delete)
-await authz.disallowAllMatching({ who: { type: "user", id: "bob" } });          // everything for bob (e.g. on deactivate)
+await authz.disallowAllMatching({ onWhat: { type: "document", id: "doc1" } }); // doc1 on either side, including hierarchy links
+await authz.disallowAllMatching({ who: { type: "user", id: "bob" } });          // rows where bob is the subject
 ```
 
-`allow`/`addMember`/`setParent` are **idempotent** on `(subject, relation, object)`: re-running a grant updates its condition instead of creating duplicates. Because of that, a temporary and a standing grant that differ only by condition can't coexist on the same triple — model "temporary + standing" with **distinct relations** (e.g. `viewer` standing, `temp_viewer` time-boxed).
+`allow`/`addMember`/`setParent` are **idempotent** on `(subject, relation, object)`. A re-grant with a condition replaces the entire condition. Omitting the condition preserves the old one. As a result, a temporary and a standing grant that differ only by condition can't coexist on the same triple — model "temporary + standing" with **distinct relations** (e.g. `viewer` standing, `temp_viewer` time-boxed).
 
 ## 5. Check permissions
 
@@ -200,7 +200,7 @@ const [canA, canB] = await authz.checkMany([
 ]);
 ```
 
-Checks traverse direct grants, group memberships (nested), hierarchy propagation, and wildcard grants — with per-check memoization so even wide/deep org graphs resolve efficiently and cycles terminate safely.
+Checks traverse direct grants, nested group memberships, hierarchy links and wildcard grants. Repeated reads can share results, but broad or deep graphs still cost more.
 
 ### Attribute conditions (ABAC)
 
@@ -239,7 +239,7 @@ const { accessible } = await authz.listAccessibleObjects({ who: { type: "user", 
 // Who can perform an action on this object? (reverse expansion; supports limit/offset pagination)
 const subjects = await authz.listSubjects({ canThey: "view", onWhat: { type: "document", id: "doc1" }, limit: 50, offset: 0 });
 
-// Existence (short-circuits) and counts — same args as listSubjects/listAccessibleObjects.
+// Existence can short-circuit. Counts cover all matches without pagination.
 // A wildcard grant (everyone(type)) counts as one entry, not a per-user expansion.
 const isShared = await authz.someoneCan({ canThey: "view", onWhat: { type: "document", id: "doc1" } });
 const viewerCount = await authz.countSubjects({ canThey: "view", onWhat: { type: "document", id: "doc1" } });
@@ -255,33 +255,39 @@ await authz.listTuples({ subject: { type: "user", id: "alice" } }, { limit: 50, 
 
 Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
 
-## Consistency & read-after-write
+## Batching and performance
 
-Every operation reads through a per-operation layer that fetches broad range reads once and resolves in memory — so a check that revisits the same subject or object many times hits storage a handful of times, not once per edge. `checkMany` shares one reader across the whole batch.
-
-**Rendering a page of many checks?** Wrap them in a read scope so they share a *single* read pass instead of one per operation:
+For a page of known rows, call `checkMany` once. Pass a bounded, tenant-scoped page of IDs and filter on the server. If a listing supplied the rows, reuse its `actions` instead of checking each row again.
 
 ```ts
-const view = await authz.withReadScope(async (scope) => {
-  const docs = await scope.listAccessibleObjects({ who, ofType: "document" });
-  const grid = await scope.checkMany(rows);
-  const why  = await scope.explain({ who, canThey: "edit", onWhat });
-  return { docs, grid, why };
-}, { preload: true });
+const visible = await authz.checkMany(
+  rows.map(({ id }) => ({
+    who, canThey: "view" as const, onWhat: { type: "document" as const, id },
+  })),
+);
+const allowedRows = rows.filter((_, i) => visible[i]);
 ```
 
-Inside the scope, `check`/`checkMany`/`explain`/`listAccessibleObjects`/`listSubjects` all share one reader, so each subject/object/relation is fetched at most once for the whole scope. `{ preload: true }` fetches the entire tuple set in **one** read up front, so every check then resolves in memory — ideal when storage round-trips are expensive (an in-browser DB, a slow link) or the working set is small. Omit it for large stores, where the per-key range reads scale better.
+- The batch shares tuple reads. Adapters with `findTuplesBatch` can combine compatible lookups across IDs. Different types, relations and graph levels may still require multiple SQL statements.
+- For mixed operations, call `scope.checkMany`, `scope.explain` and other scope methods inside `authz.withReadScope(async scope => …)`. Keep scopes local to one request. Start a fresh scope after writes.
+- Graph listings resolve matches before applying `limit` and `offset`. A small page can still traverse a large graph. For raw audits, `listTuples` passes ordinary filters and pagination to storage. Use `relation: ["viewer", "owner"]` to match either relation in one call. Filters with multiple distinct relations paginate in memory after filtering.
+- Start with on-demand reads. `preload: true` fetches **every tuple visible to the adapter** and builds indexes in memory. Measure transfer and peak memory before enabling it for a bounded store.
+- Use `allowMany` for independent grants. Supported Prisma clients can insert new rows in chunks. Repeated keys or conflicts may require individual upserts. Re-granting without `when` preserves an existing condition.
 
-By default reads are live (each broadened range read is internally consistent, but the operation isn't pinned to a single instant). For a coherent point-in-time view, pass `consistency: "strong"` — every read in the operation comes from one snapshot, **without blocking writers**:
+See the [performance playbook](packages/polizy/skills/polizy-storage/references/PERFORMANCE.md) for query plans, batch examples and measurement. The [database performance reference](DATABASE-PERFORMANCE.md) covers query counts, index tradeoffs and graph traversal costs.
+
+## Consistency & read-after-write
+
+By default operations read live data and reuse matching reads within the operation. To request a snapshot, set `consistency: "strong"` on a supported adapter with appropriate isolation.
 
 ```ts
 await authz.check({ who, canThey: "edit", onWhat, consistency: "strong" });
 await authz.checkMany(requests, { consistency: "strong" });
 ```
 
-`"strong"` is served by the adapter's optional `withSnapshot`: the in-memory adapter copies the tuple set; on a root Prisma client, the adapter opens a new interactive transaction on a separate connection — pass `PrismaAdapter(prisma, { snapshotIsolationLevel: "RepeatableRead", transactionOptions: { maxWait: 5000, timeout: 10000 } })` for Postgres MVCC (readers never block writers, writers never block readers; Prisma 8 honors `transactionOptions.timeout` and has no `maxWait`, and honors `snapshotIsolationLevel` from `@prisma/orm-postgres` 8.0.0-rc.25). Because a root-client snapshot runs on a separate connection, it does not see uncommitted writes or session settings (`SET LOCAL` / `set_config`) from a caller's transaction; pass a transaction client (`PrismaAdapter(tx)`) to bind reads and writes to your transaction instead (it omits `withSnapshot`, so `"strong"` runs on your transaction directly). Adapters without `withSnapshot` fall back to live reads.
+The adapter's optional `withSnapshot` provides isolation. On PostgreSQL, use `PrismaAdapter(prisma, { snapshotIsolationLevel: "RepeatableRead" })` for a consistent view across statements. A root-client snapshot uses its own transaction. For uncommitted writes or transaction-local row-level security, pass `PrismaAdapter(tx)`. The caller's transaction then determines isolation. Adapters without `withSnapshot` fall back to direct reads. See [Prisma storage](apps/docs/docs/storage/prisma.md) for version-specific setup and timeouts.
 
-**Read-your-writes without a round-trip:** pass freshly written (or not-yet-committed) facts as `contextualTuples`. They're evaluated as if stored, and never persisted:
+**Contextual tuples** add trusted facts for one read operation. They still read storage and cannot simulate revocations.
 
 ```ts
 await authz.check({
@@ -290,11 +296,11 @@ await authz.check({
 }); // true, even before the grant is committed
 ```
 
-Because contextual tuples represent raw relationship tuples, dynamic conditions must be defined under the `condition:` key (unlike the `when:` property taken by grant verbs). Contextual tuples (and `consistency`/`preload`) are accepted uniformly across `check`/`checkMany`/`checkOrThrow`/`explain` and the list/count/existence queries, and `withReadScope` accepts scope-wide `contextualTuples`.
+Use `condition` on raw tuples, `addMember` and `setParent`. Use `when` on `allow` and `allowMany`. Read options go inline on `check`, `checkOrThrow` and resolved list/count/existence queries. Pass them as the second argument to `explain`, `checkMany` (batch-wide) or `withReadScope` (scope-wide).
 
 ## Field-level permissions
 
-For object types listed in `fieldLevelObjects`, an id may carry a field after the separator (default `#`): `document:doc1#summary`. A grant on the **base** object (`doc1`) authorizes its fields (`doc1#summary`) via direct, group, **and** hierarchy paths, while a grant on a specific field stays scoped to that field.
+Enable `fieldLevelObjects: ["document"]` in the schema for this example. For listed types, an id may carry a field after the separator (default `#`): `document:doc1#summary`. A grant on the **base** object (`doc1`) authorizes its fields (`doc1#summary`) via direct, group, **and** hierarchy paths, while a grant on a specific field stays scoped to that field.
 
 ```ts
 await authz.allow({ who: manager, toBe: "owner", onWhat: { type: "document", id: "cert1" } });
@@ -311,8 +317,7 @@ Field ids are validated on write (empty base or empty field throws), and types *
 Some apps let their **end users** define roles in-app — a permissions matrix where
 each workspace invents its own "Billing Manager" or "Guide" from a fixed set of
 permissions. polizy supports this with **no schema change and no redeploy**: roles
-are pure data (the canonical Zanzibar "roles as data" pattern), resolved by the
-existing group + hierarchy + direct traversal.
+are pure data (the canonical Zanzibar "roles as data" pattern), resolved by group, hierarchy and direct relationships.
 
 Add the scaffold once (keeps your schema fully type-safe), then use `RoleRegistry`:
 
@@ -333,7 +338,7 @@ const base = defineSchema({
 // `grantable` = the actions custom roles may grant. Stays compile-time literal-typed.
 const schema = withRoleScaffold(base, { grantable: ["view_bookings", "issue_refunds"] });
 
-const authz = new AuthSystem({ storage: new InMemoryStorageAdapter(), schema, defaultGroupRelation: "member" });
+const authz = new AuthSystem({ storage: new InMemoryStorageAdapter(), schema });
 const roles = new RoleRegistry(authz, schema, { catalog: new InMemoryRoleCatalog() });
 
 // Create a role at runtime (the name is a string; the actions are type-checked).
@@ -343,6 +348,7 @@ const billing = await roles.defineRole({
   can: ["view_bookings", "issue_refunds"], // 'isue_refunds' → compile error
 });
 await roles.assignRole({ type: "user", id: "alice" }, billing);
+await authz.setParent({ child: { type: "booking", id: "bk1" }, parent: { type: "workspace", id: "acme" } });
 
 // Checking is the ordinary check() — no new verb.
 await authz.check({ who: { type: "user", id: "alice" }, canThey: "issue_refunds", onWhat: { type: "booking", id: "bk1" } }); // true (booking belongs to workspace:acme)
@@ -364,7 +370,7 @@ Registries sharing one catalog instance serialize `assignRole` and `deleteRole` 
 * **Type-safety:** the `grantable` actions stay a compile-time `GrantableAction<S>`
   union; only the role *name* is a runtime string, and roles come back as a branded
   `RoleRef` so a role can't be confused with a resource.
-* **Multi-tenancy:** role ids are tenant-namespaced (`role:acme/billing_manager`), so
+* **Multi-tenancy:** use `roles.roleRef(tenant, name)` for tenant-scoped role IDs so
   two workspaces can define identically-named roles with different permissions.
 * **Wildcards:** `assignRole(everyone("user"), role)` grants a role to every user.
 * **Persistence:** `InMemoryRoleCatalog`, or `PrismaRoleCatalog` from
@@ -381,37 +387,13 @@ A runnable demo (permissions matrix UI + headless walkthrough) lives in
 
 Implement the `StorageAdapter` interface (`write`, `delete`, `findTuples`, `findSubjects`, `findObjects`). `write` must be idempotent on `(subject, relation, object)`, and `delete` must apply every supplied filter. When `who` is specified, `onWhat` matches only the object. Without `who`, `onWhat` matches either endpoint. An empty filter deletes nothing. The package publishes its shared contract test suite at `polizy/storage-tests` — `import { defineStorageAdapterTestSuite } from "polizy/storage-tests"` and run it against your adapter (it registers node:test cases; see src for the expected context shape). Optionally implement `withSnapshot` to enable `consistency: "strong"` (see [Consistency & read-after-write](#consistency--read-after-write)); without it, strong checks transparently fall back to live reads.
 
+For set-based lookups implement `findTuplesBatch?(query: TupleBatch)` on the adapter and its snapshot reader. Return the same stored tuples as the individual lookups, including conditions and stable per-ID order. Apply the same tenant filters to both read methods and bind them to the same transaction. See [custom adapter examples](packages/polizy/skills/polizy-storage/references/CUSTOM-ADAPTERS.md#batch-lookups).
+
 ## Limitations
 
 * **Grants-only.** No deny tuples; model exceptions with narrower relations/objects.
 * **Conditions** cover time windows and attribute predicates — not a full policy language.
-* **No consistency tokens (yet).** `consistency: "strong"` pins one operation to a point-in-time snapshot, and `contextualTuples` give read-your-writes — but there are no Zanzibar "zookies"/new-enemy protection *across* operations. That layer is deferred until `polizy` grows caching/replicas that make it meaningful; today reads reflect committed tuples.
-
-## Migrating to 0.8
-
-**Before deploying**, check whether any tenant **type** contains `:` or `/`. Audit affected role ownership and reconcile stored assignments and grants. The Prisma tables stay the same. Custom adapters should also check their deletion filters.
-
-The [0.7 to 0.8 migration guide](packages/polizy/skills/polizy/migrations/migrate-0.7-to-0.8.md) covers these steps, stricter condition checks and listing behavior. It first shipped in 0.8.1 and also applies to 0.8.0.
-
-## Migrating to 0.7.0
-
-0.7.0 adds Prisma 7 and Prisma 8 support, transaction-client binding (`PrismaAdapter(tx)` / `PrismaRoleCatalog(tx)`), `tuple: StoredTuple` on non-field `ExplainNode`s, `ReadOnlyStorage` and `Relation` type exports, and 6 new `polizy/storage-tests` contract checks. See [migrate-0.6-to-0.7.md](packages/polizy/skills/polizy/migrations/migrate-0.6-to-0.7.md) for the full checklist.
-
-## Migrating from 0.2.x → 0.3.0
-
-0.3.0 fixes correctness bugs (especially in the Prisma adapter) and adds APIs. Breaking changes:
-
-* **Prisma import moved.** The adapter is now exported **only** from `polizy/prisma-storage` (it was also on the main `polizy` entry in 0.2.x). Use `import { PrismaStorageAdapter } from "polizy/prisma-storage"` — still a factory (no `new`). Add the `@@unique` constraint shown above; without it, idempotent upserts can't work.
-* **`throwOnMaxDepth` → `maxDepthBehavior`.** Replace the `throwOnMaxDepth` boolean with `maxDepthBehavior: "throw" | "deny"` (default `"throw"` — `check` throws `MaxDepthExceededError` past `defaultCheckDepth`, which also rose from 10 to 20). Use `"deny"` for the old silent-`false` behavior.
-* **Field ids are opt-in.** Declare `fieldLevelObjects` for types that use `#`; previously *any* id containing `#` inherited from its prefix (a privilege-bleed risk). This is now off by default.
-* **`defineSchema` throws** on dangling relation/action references (was a `console.warn`).
-* **Multiple group/hierarchy relations** require `as` on `addMember`/`setParent`/`removeMember`/`removeParent` (inferred when there's exactly one).
-* **No `console` output.** Provide a `logger` if you want warnings.
-* Time-based conditions now round-trip correctly through the Prisma adapter (previously they threw), and revocation no longer over-deletes.
-
-New: `checkMany`, `checkOrThrow`, `explain`, `listSubjects`, `allowMany`, wildcard `everyone()`, attribute-predicate conditions, paginated `listTuples`/`listAccessibleObjects`.
-
-A bundled, version-aware upgrade router and per-step migration guides ship with the package under `skills/polizy/migrations/` (see `migrate-0.2-to-0.3.md`).
+* **No cross-operation consistency tokens.** Snapshot isolation applies within an operation or scope. Replica lag and other transactions can affect subsequent requests.
 
 ## Examples
 

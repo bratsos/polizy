@@ -20,7 +20,7 @@ For example:
 Tuples are powerful because they:
 1. **Separate data from logic** - The schema defines rules, tuples store facts
 2. **Enable auditing** - You can see exactly who has what access
-3. **Support revocation** - Remove a tuple, remove the access
+3. **Support revocation** - Removing a tuple closes that path. Other grants can still authorize the action.
 4. **Allow inheritance** - Through groups and hierarchies
 
 ## Relations
@@ -150,13 +150,13 @@ await authz.allow({
   toBe: "editor",
   onWhat: { type: "project", id: "project1" },
   when: {
-    validSince: new Date("2024-01-01"),
-    validUntil: new Date("2024-03-31")
+    validSince: new Date(),
+    validUntil: new Date(Date.now() + 30 * 86_400_000)
   }
 });
 ```
 
-The permission is only valid within the specified time range.
+The grant takes effect at `validSince` and expires at `validUntil`. The end time is exclusive.
 
 Use cases:
 - Temporary access for contractors
@@ -169,7 +169,7 @@ Use cases:
 When you call `authz.check()`, Polizy evaluates:
 
 1. **Direct check**: Does the subject have a required relation on the object?
-2. **Field fallback**: If object is `doc1#field`, also check `doc1`
+2. **Field fallback**: For a type in `fieldLevelObjects`, also check the base of `doc1#field`
 3. **Group expansion**: Is the subject in any groups? Check each group recursively
 4. **Hierarchy traversal**: Does the object have parents? Check permissions on parents
 
@@ -197,11 +197,12 @@ To prevent infinite loops (circular group memberships), Polizy has a depth limit
 const authz = new AuthSystem({
   storage,
   schema,
-  defaultCheckDepth: 10  // Default, can be customized
+  defaultCheckDepth: 20,
+  maxDepthBehavior: "throw"
 });
 ```
 
-If the check exceeds this depth, it returns `false` (or throws if `throwOnMaxDepth: true`).
+A check that exceeds the default depth of 20 throws `MaxDepthExceededError`. Set `maxDepthBehavior: "deny"` to deny over-budget paths. Cycle detection also guards recursive checks.
 
 ## Next Steps
 

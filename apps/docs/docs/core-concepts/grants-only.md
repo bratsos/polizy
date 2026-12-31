@@ -46,30 +46,14 @@ For practical examples of temporary grants, see [Temporary Access](../guides/tem
 
 ---
 
-## Embedded (In-Process) vs. External Services
+## Embedded authorization
 
-Most Zanzibar-inspired authorization engines (like SpiceDB, Ory Keto, or OpenFGA) are designed as external, distributed microservices. polizy takes a different approach: **it is fully embedded**.
+The resolver runs in your application process. Storage adapters provide the tuples, so a remote database can still require several round trips per operation. For a page of known resources, use `checkMany` to share reads and let compatible adapters batch queries. See [Performance](../performance/overview.md).
 
-| Feature | polizy (Embedded) | External Zanzibar Services |
-| --- | --- | --- |
-| **Infrastructure** | Runs in-process on your application server. | Requires deploying and managing a separate service cluster. |
-| **Latency** | Extremely low; no network hop for checks. | Network latency overhead for every authorization query. |
-| **Storage** | Connects to your existing database (via Prisma, etc.). | Requires its own database (typically CockroachDB or Spanner). |
-| **Deployment** | Part of your application code. | Must be updated and scaled independently. |
+## Consistency
 
-polizy gives you the powerful graph-traversal model of Zanzibar without the operational complexity of running a separate distributed database cluster.
+Checks use the data visible to the storage connection. Replica lag, transaction isolation and cached reads within a scope can all affect a decision.
 
----
+To share a snapshot across several operations, use `withReadScope` with `consistency: "strong"` and a snapshot-capable adapter. Verify that the database isolation level provides a stable snapshot. A scope lasts for one callback. Separate requests cannot exchange consistency tokens.
 
-## Consistency and Limitations
-
-Because polizy is embedded and database-agnostic, it handles consistency differently than distributed Zanzibar services:
-
-### No Cross-Operation Consistency Tokens
-Distributed Zanzibar systems prevent the "new enemy problem" (a race condition where a stale cache allows a removed user to view a new document) using consistency tokens called "zookies."
-
-polizy **does not support cross-operation consistency tokens**. Access checks always reflect the current state of your database. 
-* To ensure a point-in-time snapshot *within* a single batch of checks or page render, you can use `consistency: "strong"` inside a read scope.
-* Across different operations or requests, polizy relies on the underlying storage engine's commit consistency.
-
-To read more about optimizing check performance and managing point-in-time reads, see [Consistency and Read Scopes](../performance/consistency.md).
+See [Consistency and Snapshots](../performance/consistency.md) for transaction settings and visibility of uncommitted writes.

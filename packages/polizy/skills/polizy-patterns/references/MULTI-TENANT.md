@@ -20,7 +20,7 @@ There are two main approaches:
 
 ## Approach 1: Hierarchy-Based (Recommended)
 
-Use organizations as parent of all resources.
+Use globally unique resource IDs and link each resource to its owning organization. Parent links grant inheritance. They do not prevent cross-tenant reads, direct grants or wildcard access. Resolve the tenant from trusted application context and constrain database queries independently. Bind tuple writes and application writes to the same transaction when creating resources.
 
 ### Schema
 
@@ -48,6 +48,7 @@ const schema = defineSchema({
     invite_member: ["org_owner", "org_admin"],
 
     // Resource actions
+    share_externally: ["owner"],
     delete: ["owner", "org_admin"],
     edit: ["owner", "editor", "org_admin"],
     view: ["owner", "editor", "viewer", "org_admin", "org_member"],
@@ -71,19 +72,10 @@ async function createOrganization(ownerId: string, orgName: string) {
   const orgObj = { type: "org", id: org.id };
   const owner = { type: "user", id: ownerId };
 
-  // Grant owner role
-  await authz.allow({
-    who: owner,
-    toBe: "org_owner",
-    onWhat: orgObj
-  });
-
-  // Owner is also a member
-  await authz.allow({
-    who: owner,
-    toBe: "org_member",
-    onWhat: orgObj
-  });
+  await authz.allowMany([
+    { who: owner, toBe: "org_owner", onWhat: orgObj },
+    { who: owner, toBe: "org_member", onWhat: orgObj },
+  ]);
 
   return org;
 }
@@ -146,18 +138,10 @@ async function createDocument(userId: string, orgId: string, content: string) {
 
   const docObj = { type: "document", id: doc.id };
 
-  // Grant owner
-  await authz.allow({
-    who: user,
-    toBe: "owner",
-    onWhat: docObj
-  });
-
-  // Set org as parent (enables org-level access)
-  await authz.setParent({
-    child: docObj,
-    parent: org
-  });
+  await authz.allowMany([
+    { who: user, toBe: "owner", onWhat: docObj },
+    { who: docObj, toBe: "parent", onWhat: org },
+  ]);
 
   return doc;
 }
@@ -166,7 +150,7 @@ async function createDocument(userId: string, orgId: string, content: string) {
 ### Tenant Isolation Check
 
 ```typescript
-async function getDocument(userId: string, docId: string) {
+async function getDocument(userId: string, orgId: string, docId: string) {
   const user = { type: "user", id: userId };
   const doc = { type: "document", id: docId };
 
@@ -181,30 +165,31 @@ async function getDocument(userId: string, docId: string) {
     throw new ForbiddenError("Cannot access this document");
   }
 
-  return db.documents.findUnique({ where: { id: docId } });
+  return db.documents.findFirst({ where: { id: docId, orgId } });
 }
 ```
 
 ### Listing Accessible Resources
 
 ```typescript
-async function getMyDocuments(userId: string) {
-  const result = await authz.listAccessibleObjects({
-    who: { type: "user", id: userId },
-    ofType: "document"
+async function getMyDocuments(userId: string, orgId: string) {
+  const rows = await db.documents.findMany({
+    where: { orgId }, select: { id: true, title: true }, orderBy: { id: "asc" }, take: 50,
   });
-
-  return result.accessible;
+  const flags = await authz.checkMany(rows.map(({ id }) => ({
+    who: { type: "user" as const, id: userId },
+    canThey: "view" as const,
+    onWhat: { type: "document" as const, id },
+  })));
+  return rows.filter((_, i) => flags[i]);
 }
-
-// Returns only documents user can access through:
-// - Direct permissions
-// - Org membership (via hierarchy)
 ```
+
+A page can be short. See [the performance playbook](../../polizy-storage/references/PERFORMANCE.md) for cursor handling. An unrestricted `listAccessibleObjects` can include grants from other tenants.
 
 ## Approach 2: Tenant-Prefixed IDs
 
-Include the tenant when local IDs repeat across organizations. Use the same encoding for grants, checks and revocations. If you change an existing format, reconcile stored tuples before switching readers.
+Include the tenant when local IDs repeat across organizations. Use the same encoding for grants, checks and revocations.
 
 ### ID Format
 
@@ -275,7 +260,7 @@ async function getDocument(userId: string, orgId: string, docId: string) {
     throw new ForbiddenError();
   }
 
-  return db.documents.findUnique({ where: { id: docId } });
+  return db.documents.findFirst({ where: { id: docId, orgId } });
 }
 ```
 
@@ -376,7 +361,7 @@ async function shareWithExternalUser(
   // Verify owner
   const isOwner = await authz.check({
     who: owner,
-    canThey: "delete",  // Proxy for ownership
+    canThey: "share_externally",
     onWhat: doc
   });
 
@@ -401,119 +386,54 @@ async function shareWithExternalUser(
 }
 ```
 
-## Organization Roles Pattern
+## Changing a direct organization role
+
+Use the transaction client for both application data and `authz`. Authorize the caller and serialize changes to the same user's role. Replace the specific grant and leave independent memberships untouched. For example, an owner can also have the separate `org_member` grant used above.
 
 ```typescript
-// Define org-level roles
-const ORG_ROLES = {
-  owner: "org_owner",      // Full control
-  admin: "org_admin",      // Manage members, resources
-  member: "org_member",    // Basic access
-  billing: "org_billing",  // Billing only
-  readonly: "org_readonly" // View only
-} as const;
+type OrgRole = "org_owner" | "org_admin" | "org_member";
 
-async function setOrgRole(
+async function replaceOrgRole(
   orgId: string,
   userId: string,
-  role: keyof typeof ORG_ROLES
+  previous: OrgRole,
+  next: OrgRole,
 ) {
   const org = { type: "org", id: orgId };
   const user = { type: "user", id: userId };
+  if (previous === next) return;
 
-  // Remove existing roles
-  for (const roleValue of Object.values(ORG_ROLES)) {
-    await authz.disallowAllMatching({
-      who: user,
-      was: roleValue,
-      onWhat: org
-    });
-  }
-
-  // Grant new role
-  await authz.allow({
-    who: user,
-    toBe: ORG_ROLES[role],
-    onWhat: org
+  const removed = await authz.disallowAllMatching({
+    who: user, was: previous, onWhat: org,
   });
+  if (removed !== 1) throw new Error("Expected role changed");
+  await authz.allow({ who: user, toBe: next, onWhat: org });
 }
 ```
 
-## Switching Organizations
+## Switching organizations
 
-For users in multiple orgs:
+Read a bounded, tenant-authorized page of memberships from the application's organization directory. Batch eligibility checks for those IDs with `checkMany`. Raw grant inspection is a different operation. To inspect the direct org roles defined in the first schema, constrain the relationship set and use bare IDs.
 
 ```typescript
-async function getUserOrganizations(userId: string) {
-  const user = { type: "user", id: userId };
-
-  // Find all org-related tuples for user
-  const tuples = await authz.listTuples({
-    subject: user
-  });
-
-  const orgs = tuples
-    .filter(t => t.object.type === "org")
-    .map(t => ({
-      orgId: t.object.id,
-      role: t.relation
-    }));
-
-  return orgs;
-}
-
-// Get available orgs for user
-const orgs = await getUserOrganizations("alice");
-// [
-//   { orgId: "acme", role: "org_owner" },
-//   { orgId: "globex", role: "org_member" }
-// ]
+const grants = await authz.listTuples({
+  subject: { type: "user", id: userId },
+  relation: ["org_owner", "org_admin", "org_member"],
+});
+const orgs = grants.filter(t => t.object.type === "org");
 ```
 
-## Best Practices
+With a batch-capable adapter this avoids retrieving unrelated document grants. A fallback adapter may still load all of the user's tuples. These are stored rows, including expired or conditional grants, so verify access separately. Use a fresh reader for each tenant and avoid unscoped preload.
 
-1. **Use hierarchy for tenant isolation** - Simpler than prefixed IDs
-2. **Always check org membership first** - Before resource access
-3. **Grant org roles, not just resource roles** - For consistent access patterns
-4. **Handle cross-org sharing explicitly** - Time-limited if possible
-5. **Audit org-level operations** - Log member additions/removals
+## Best practices
+
+1. Verify the caller's membership where required and enforce tenant predicates in every application query.
+2. Use globally unique IDs or include the tenant in the identity. Model inheritance separately.
+3. Preserve tenant boundaries on batch queries and snapshots.
+4. Test cross-tenant ID collisions, direct shares and wildcard grants.
+5. Audit role and membership changes.
 
 ## Anti-Patterns
-
-### Don't: Check resource without org context
-
-```typescript
-// ❌ Bad - no tenant context
-await authz.check({
-  who: user,
-  canThey: "view",
-  onWhat: { type: "document", id: docId }
-});
-// User might access wrong tenant's doc!
-
-// ✅ Good - hierarchy provides context
-// (Document has parent → org, so check is scoped)
-await authz.setParent({ child: doc, parent: org });
-await authz.check({
-  who: user,
-  canThey: "view",
-  onWhat: doc
-});
-```
-
-### Don't: Forget to set parent org
-
-```typescript
-// ❌ Bad - orphaned resource
-const doc = await db.documents.create({ ... });
-await authz.allow({ who: user, toBe: "owner", onWhat: docObj });
-// No parent = no tenant isolation!
-
-// ✅ Good - always set parent
-const doc = await db.documents.create({ ... });
-await authz.allow({ who: user, toBe: "owner", onWhat: docObj });
-await authz.setParent({ child: docObj, parent: org });
-```
 
 ### Don't: Share tenant-prefixed IDs externally
 

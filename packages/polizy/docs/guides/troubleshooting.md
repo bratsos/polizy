@@ -41,32 +41,7 @@ actionToRelations: {
 
 ### 2. Max Depth Exceeded
 
-**Symptom:** User has permission through deeply nested groups, but `check()` returns `false`.
-
-**Cause:** Group chain exceeds `defaultCheckDepth` (default: 10).
-
-```typescript
-// User → Group1 → Group2 → ... → Group15 → has permission
-// With default depth of 10, check stops before reaching Group15
-```
-
-**Solution:** Either increase the depth limit or restructure your groups:
-
-```typescript
-// Option 1: Increase depth
-const authz = new AuthSystem({
-  storage,
-  schema,
-  defaultCheckDepth: 20,  // Increase from 10
-});
-
-// Option 2: Enable throwOnMaxDepth to detect this issue
-const authz = new AuthSystem({
-  storage,
-  schema,
-  throwOnMaxDepth: true,  // Throws instead of silent false
-});
-```
+An over-budget path raises `MaxDepthExceededError` by default. In `maxDepthBehavior: "deny"` it contributes no grant. Inspect your group and parent paths. `defaultCheckDepth` defaults to 20. A different valid path can still grant access in deny mode. `explain` skips over-budget paths without throwing.
 
 ### 3. Missing Group Membership
 
@@ -145,11 +120,11 @@ await authz.allow({
   toBe: "viewer",
   onWhat: doc,
   when: {
-    validSince: new Date("2024-02-01"),  // Future date
+    validSince: new Date(Date.now() + 86_400_000),  // Starts in 24 hours
   },
 });
 
-// Check on 2024-01-15 returns false
+// This grant does not authorize an immediate check.
 ```
 
 **Solution:** Verify the condition dates or wait until the valid period.
@@ -212,80 +187,15 @@ relations: {
 
 ## Prisma Adapter Issues
 
-### "Cannot find module './prisma/client-generated'"
-
-**Cause:** Prisma client hasn't been generated.
-
-**Solution:**
-
-```bash
-cd packages/polizy
-pnpm prisma generate
-```
-
-### "Table 'polizy_tuple' doesn't exist"
-
-**Cause:** Database schema hasn't been applied.
-
-**Solution:**
-
-```bash
-# Development
-pnpm prisma db push
-
-# Production
-pnpm prisma migrate deploy
-```
+Check the adapter import from `polizy/prisma-storage`, the active client's generated schema or contract, the tuple compound unique key and deployed indexes. See the [Prisma guide](../../skills/polizy-storage/references/PRISMA-ADAPTER.md).
 
 ## Performance Issues
 
-### Slow `check()` Calls
-
-**Possible causes:**
-
-1. **Too many group levels** - Each level requires a database query
-2. **No caching** - Same checks repeated without caching
-
-**Solutions:**
-
-```typescript
-// 1. Reduce group nesting (aim for 2-3 levels max)
-
-// 2. Add caching for read-heavy workloads
-import { LRUCache } from "lru-cache";
-
-const cache = new LRUCache<string, boolean>({ max: 10000, ttl: 60000 });
-
-async function cachedCheck(who, action, onWhat) {
-  const key = `${who.type}:${who.id}|${action}|${onWhat.type}:${onWhat.id}`;
-  let result = cache.get(key);
-  if (result !== undefined) return result;
-
-  result = await authz.check({ who, canThey: action, onWhat });
-  cache.set(key, result);
-  return result;
-}
-```
-
-### Slow `listAccessibleObjects()` Calls
-
-**Cause:** This method is inherently expensive as it checks all possible objects.
-
-**Solutions:**
-
-1. Add an action filter to reduce checks
-2. Set a reasonable `maxDepth`
-3. Paginate results in your application layer
-
-```typescript
-// More efficient with action filter
-const result = await authz.listAccessibleObjects({
-  who: user,
-  ofType: "document",
-  canThey: "edit",  // Reduces objects to check
-  maxDepth: 5,      // Limits recursion
-});
-```
+- A separate `check` in a row loop creates independent readers. Collect a bounded page and use `checkMany`, or a request-local `withReadScope` for different operations.
+- A cross-request decision cache can allow revoked access. Reopen scopes after writes and keep grant context request-local.
+- Measure rows per query. If a user owns many unrelated objects, a point check should target the object and the subject's relevant memberships. For a shared audience, use a group grant with reusable memberships.
+- Graph pages limit returned matches after traversal. Raw `listTuples` sends pagination to storage unless `relation` is an array. Use `someoneCan` for existence.
+- See the [performance playbook](../../skills/polizy-storage/references/PERFORMANCE.md) for batch reads, preload costs, indexes and measurements.
 
 ## Warning Messages
 
@@ -293,13 +203,7 @@ const result = await authz.listAccessibleObjects({
 
 **Meaning:** The group/hierarchy chain is deeper than `defaultCheckDepth`.
 
-**Impact:** Permission check returned `false` even if permission exists.
-
-**Solutions:**
-
-1. Increase `defaultCheckDepth`
-2. Restructure groups to reduce nesting
-3. Enable `throwOnMaxDepth: true` to catch these early
+Verify `maxDepthBehavior` and check that the intended group and hierarchy chains fit the configured depth budget.
 
 ### "disallowAllMatching called with an empty filter"
 
@@ -330,6 +234,7 @@ const authz = new AuthSystem({
   storage,
   schema,
   logger: {
+    error: (msg) => debugLog.push(msg),
     warn: (msg) => {
       debugLog.push(msg);
       console.warn("[Polizy]", msg);
@@ -379,4 +284,4 @@ console.log("Team1 members:", members.map(t => t.subject));
 1. **Check the examples** in `src/scenarios/` for working implementations
 2. **Review the schema** - most issues come from misconfigured schemas
 3. **Inspect the tuples** - verify the data matches your expectations
-4. **Enable throwOnMaxDepth** - silent failures are hard to debug
+4. **Inspect depth errors** before raising the limit

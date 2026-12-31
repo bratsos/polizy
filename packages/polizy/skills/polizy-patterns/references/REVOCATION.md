@@ -2,14 +2,6 @@
 
 Remove permissions from users, groups, and resources.
 
-> **0.3.0: revocation is precise.** `removeParent`, `removeMember`, and
-> single-tuple `disallowAllMatching({ who, was, onWhat })` delete exactly the
-> matching tuple(s) — they no longer over-delete unrelated tuples (e.g. a
-> parent's own parent link). Both the in-memory and Prisma adapters behave
-> identically. If your schema declares **more than one** group or hierarchy
-> relation, pass `as: "<relation>"` to `removeMember`/`removeParent`
-> (see [Multiple Group / Hierarchy Relations](#multiple-group--hierarchy-relations)).
-
 ## When to Use
 
 - User leaves organization
@@ -22,39 +14,9 @@ Remove permissions from users, groups, and resources.
 
 ### disallowAllMatching
 
-Removes tuples matching the filter criteria:
+Supply at least one of `who`, `was`, `onWhat`. All supplied criteria must match. With `who`, `onWhat` matches the object. Without `who`, it matches either endpoint. The return value counts rows deleted. Repeating the same deletion can return zero.
 
-```typescript
-await authz.disallowAllMatching({
-  who?: Subject,     // Filter by subject
-  was?: string,      // Filter by relation
-  onWhat?: Object    // Filter by object
-});
-```
-
-### removeMember
-
-Removes group membership:
-
-```typescript
-await authz.removeMember({
-  member: Subject,
-  group: Object,
-  as?: string  // required only when the schema has >1 group relation
-});
-```
-
-### removeParent
-
-Removes hierarchy relationship:
-
-```typescript
-await authz.removeParent({
-  child: Object,
-  parent: Object,
-  as?: string  // required only when the schema has >1 hierarchy relation
-});
-```
+Use `removeMember({ member, group, as })` to target one group link and `removeParent({ child, parent, as })` to target one parent link. Supply `as` when the relation is ambiguous.
 
 ## Revocation Patterns
 
@@ -72,7 +34,7 @@ await authz.disallowAllMatching({
 ### 2. Remove All User Permissions on Resource
 
 ```typescript
-// Remove ALL of bob's permissions on doc1
+// Remove Bob’s direct tuples on doc1. Other paths can still grant access.
 await authz.disallowAllMatching({
   who: { type: "user", id: "bob" },
   onWhat: { type: "document", id: "doc1" }
@@ -82,7 +44,7 @@ await authz.disallowAllMatching({
 ### 3. Remove User from Everywhere
 
 ```typescript
-// Remove ALL of bob's permissions on everything
+// Remove all of Bob’s outgoing tuples across this store.
 await authz.disallowAllMatching({
   who: { type: "user", id: "bob" }
 });
@@ -97,7 +59,7 @@ await authz.disallowAllMatching({
 });
 ```
 
-### 5. Remove Specific Role Everywhere
+### 5. Remove a specific relation touching a resource
 
 ```typescript
 // Remove all "owner" permissions on doc1
@@ -133,16 +95,14 @@ await authz.removeParent({
 
 ## Multiple Group / Hierarchy Relations
 
-With exactly one group (or hierarchy) relation, polizy infers which to remove.
-When the schema declares **more than one**, you must say which with `as`, or it
-throws a `SchemaError`:
+Use `as` to select the relation explicitly, or set `defaultGroupRelation` and `defaultHierarchyRelation`. Otherwise polizy infers a sole eligible relation. The role scaffold excludes `assignee` from inference.
 
 ```typescript
 // schema.relations has two group relations: `member` and `orgMember`
 await authz.removeMember({
   member: { type: "user", id: "alice" },
   group: { type: "team", id: "engineering" },
-  as: "member"        // required — disambiguates the group relation
+  as: "member"        // selects the group relation
 });
 
 await authz.removeMember({
@@ -173,98 +133,29 @@ await authz.disallowAllMatching({
 
 ### User Offboarding
 
+For account-wide offboarding, remove the user's outgoing tuples in one call. This includes direct grants, group memberships and role assignments. A wildcard grant can still authorize that subject type. Disable the account in the application as well. If the user leaves just one tenant, target that tenant's memberships and direct grants explicitly.
+
 ```typescript
 async function offboardUser(userId: string) {
-  const user = { type: "user", id: userId };
-
-  // 1. Remove from all groups
-  const groupMemberships = await authz.listTuples({
-    subject: user,
-    relation: "member"
-  });
-
-  for (const tuple of groupMemberships) {
-    await authz.removeMember({
-      member: user,
-      group: tuple.object
-    });
-  }
-
-  // 2. Remove all direct permissions
-  await authz.disallowAllMatching({ who: user });
-
-  console.log(`Offboarded user ${userId}`);
+  return authz.disallowAllMatching({ who: { type: "user", id: userId } });
 }
 ```
 
-### Resource Deletion
+### Resource deletion
+
+When the document itself is deleted, `onWhat` without `who` removes all tuples touching that exact identity, including links from the document to its parents. Run both steps in one transaction using the same client. Field IDs are separate identities. Include those in cleanup if your model uses them.
 
 ```typescript
 async function deleteDocument(docId: string) {
-  const doc = { type: "document", id: docId };
-
-  // 1. Remove from parent (if any)
-  const parentTuples = await authz.listTuples({
-    subject: doc,
-    relation: "parent"
+  await prisma.$transaction(async tx => {
+    const txAuthz = new AuthSystem({ storage: PrismaAdapter(tx), schema });
+    await txAuthz.disallowAllMatching({ onWhat: { type: "document", id: docId } });
+    await tx.document.delete({ where: { id: docId } });
   });
-
-  for (const tuple of parentTuples) {
-    await authz.removeParent({
-      child: doc,
-      parent: tuple.object
-    });
-  }
-
-  // 2. Remove all permissions on the document
-  await authz.disallowAllMatching({ onWhat: doc });
-
-  // 3. Delete from database
-  await db.documents.delete({ where: { id: docId } });
 }
 ```
 
-### Folder Deletion (Recursive)
-
-```typescript
-async function deleteFolder(folderId: string) {
-  const folder = { type: "folder", id: folderId };
-
-  // 1. Find all children
-  const children = await authz.listTuples({
-    object: folder,
-    relation: "parent"
-  });
-
-  // 2. Recursively delete children
-  for (const child of children) {
-    if (child.subject.type === "folder") {
-      await deleteFolder(child.subject.id);
-    } else {
-      await deleteDocument(child.subject.id);
-    }
-  }
-
-  // 3. Remove folder from its parent
-  const parentTuples = await authz.listTuples({
-    subject: folder,
-    relation: "parent"
-  });
-
-  for (const tuple of parentTuples) {
-    await authz.removeParent({
-      child: folder,
-      parent: tuple.object
-    });
-  }
-
-  // 4. Remove all permissions on folder
-  await authz.disallowAllMatching({ onWhat: folder });
-
-  // 5. Delete from database
-  await db.folders.delete({ where: { id: folderId } });
-}
-```
+For folder trees, derive the deletion set from the application’s ownership model. A hierarchy link can mean inherited access without ownership. Guard cycles and multiple parents. For large deletions, use a database operation that joins a bounded set of owned IDs and deletes matching tuples in both directions. Avoid recursive per-child reads and writes.
 
 ### Role Downgrade
 
@@ -278,7 +169,7 @@ async function downgradeUserRole(
   const user = { type: "user", id: userId };
   const resource = { type: "document", id: resourceId };
 
-  // Remove old role
+  // Remove current role
   await authz.disallowAllMatching({
     who: user,
     was: fromRole,
@@ -307,108 +198,21 @@ async function unshareDocument(docId: string, userId: string) {
   });
 }
 
-// Or unshare from everyone
-async function unshareFromAll(docId: string, keepOwnerId: string) {
-  const doc = { type: "document", id: docId };
-
-  // Get all permissions
-  const tuples = await authz.listTuples({ object: doc });
-
-  // Remove all except owner
-  for (const tuple of tuples) {
-    if (tuple.subject.id !== keepOwnerId) {
-      await authz.disallowAllMatching({
-        who: tuple.subject,
-        was: tuple.relation,
-        onWhat: doc
-      });
-    }
-  }
-}
 ```
 
-### Team Disbanding
+For exclusions such as "everyone except owners", a single broad filter may delete unrelated links. Use a database operation constrained to the intended object and sharing relations with explicit exclusions. Preserve both subject type and ID. Test shared resources, self-links and inherited access.
+
+### Team disbanding
+
+When deleting the team and **all** its links, a single filtered delete removes members, parent memberships and grants involving the team. For a membership-only change, use a narrower filter.
 
 ```typescript
-async function disbandTeam(teamId: string) {
-  const team = { type: "team", id: teamId };
-
-  // 1. Remove all members from team
-  const members = await authz.listTuples({
-    object: team,
-    relation: "member"
-  });
-
-  for (const tuple of members) {
-    await authz.removeMember({
-      member: tuple.subject,
-      group: team
-    });
-  }
-
-  // 2. Remove team from parent groups
-  const parentGroups = await authz.listTuples({
-    subject: team,
-    relation: "member"
-  });
-
-  for (const tuple of parentGroups) {
-    await authz.removeMember({
-      member: team,
-      group: tuple.object
-    });
-  }
-
-  // 3. Remove all team permissions
-  await authz.disallowAllMatching({ who: team });
-}
+await authz.disallowAllMatching({ onWhat: { type: "team", id: teamId } });
 ```
 
-### Transfer Ownership
+### Transfer ownership
 
-```typescript
-async function transferOwnership(
-  resourceId: string,
-  fromUserId: string,
-  toUserId: string
-) {
-  const resource = { type: "document", id: resourceId };
-  const fromUser = { type: "user", id: fromUserId };
-  const toUser = { type: "user", id: toUserId };
-
-  // Verify current ownership
-  const isOwner = await authz.check({
-    who: fromUser,
-    canThey: "delete",  // Proxy for ownership check
-    onWhat: resource
-  });
-
-  if (!isOwner) {
-    throw new Error("Only owner can transfer ownership");
-  }
-
-  // Remove current owner
-  await authz.disallowAllMatching({
-    who: fromUser,
-    was: "owner",
-    onWhat: resource
-  });
-
-  // Grant to new owner
-  await authz.allow({
-    who: toUser,
-    toBe: "owner",
-    onWhat: resource
-  });
-
-  // Optionally: keep old owner as editor
-  await authz.allow({
-    who: fromUser,
-    toBe: "editor",
-    onWhat: resource
-  });
-}
-```
+Authorize a dedicated transfer action. In a transaction, enforce the current owner's identity and remove that ownership tuple. Check the deletion count. Use `allowMany` for the new owner and any continuing editor grant. Protect the application record against simultaneous transfers. Access to delete a document does not imply authority to transfer it.
 
 ## Safety Considerations
 
@@ -422,59 +226,14 @@ await authz.disallowAllMatching({});
 // Warning: "disallowAllMatching called with an empty filter"
 ```
 
-### Verification Before Revocation
+### Verify the deletion and record the outcome
+
+Use the affected row count to distinguish a change from a no-op. A preliminary read can race another writer and costs a round trip. Record audit events with the same transaction if they must match committed changes.
 
 ```typescript
-async function safeRevoke(userId: string, resourceId: string, role: string) {
-  const user = { type: "user", id: userId };
-  const resource = { type: "resource", id: resourceId };
-
-  // Check permission exists before revoking
-  const tuples = await authz.listTuples({
-    subject: user,
-    relation: role,
-    object: resource
-  });
-
-  if (tuples.length === 0) {
-    throw new Error(`User ${userId} doesn't have ${role} on ${resourceId}`);
-  }
-
-  await authz.disallowAllMatching({
-    who: user,
-    was: role,
-    onWhat: resource
-  });
-}
-```
-
-### Audit Logging
-
-```typescript
-async function auditedRevoke(
-  revokedBy: string,
-  userId: string,
-  resourceId: string,
-  role: string
-) {
-  const user = { type: "user", id: userId };
-  const resource = { type: "resource", id: resourceId };
-
-  // Log before revocation
-  await auditLog.create({
-    action: "permission_revoked",
-    revokedBy,
-    affectedUser: userId,
-    resource: resourceId,
-    role,
-    timestamp: new Date()
-  });
-
-  await authz.disallowAllMatching({
-    who: user,
-    was: role,
-    onWhat: resource
-  });
+const removed = await authz.disallowAllMatching({ who: user, was: "editor", onWhat: doc });
+if (removed === 0) {
+  // No direct editor tuple matched. Handle according to your API's idempotency policy.
 }
 ```
 
@@ -535,21 +294,10 @@ row locks (`FOR SHARE`) before acting:
 1. **Clean up on delete** - Remove permissions when deleting resources
 2. **Full offboarding** - Remove from groups AND direct permissions
 3. **Audit revocations** - Log who revoked what and when
-4. **Verify before revoking** - Ensure permission exists
-5. **Handle cascading** - Recursively clean up children
+4. **Verify the outcome** using the affected-row count. Check effective access separately when needed.
+5. **Scope cleanup** to verified owned resources and relationships.
 
 ## Anti-Patterns
-
-### Don't: Forget group memberships
-
-```typescript
-// ❌ Bad - only removes direct permissions
-await authz.disallowAllMatching({ who: user });
-// User still in groups!
-
-// ✅ Good - remove from groups too
-await offboardUser(userId);  // Handles both
-```
 
 ### Don't: Leave orphaned permissions
 

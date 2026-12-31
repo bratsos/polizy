@@ -1,422 +1,113 @@
-# Storage Performance Optimization
+# Polizy performance playbook
 
-Strategies for high-performance authorization at scale.
+Use this when a handler renders a page, seeds grants, lists access, or spends time in storage. Identify the adapter, available batch and snapshot methods, and the actual database indexes first.
 
-## What 0.3.0 already does for you
+## 1. Choose the smallest operation that answers the question
 
-Two former cliffs are fixed in the engine — you do not need to work around them:
+| Need | Use | Watch for |
+| --- | --- | --- |
+| One decision | `check` or `checkOrThrow` | A denial may examine many more paths than a direct allow. |
+| Several actions, fields or known rows | `checkMany(requests, options)` | Results follow request order. Concurrent separate `check` calls each create their own reader. |
+| Mixed queries for one response | `withReadScope(async scope => …, options)` | Call methods on `scope`. Outer `authz` calls bypass its reader. |
+| Whether anyone qualifies | `someoneCan` | Can stop early. Field-enabled schemas can require candidate verification. |
+| All eligible subjects or objects | `listSubjects`, `listAccessibleObjects` | Reuse the object's returned `actions` for the UI. |
+| Exact totals | `countSubjects`, `countAccessibleObjects` | Traversal still resolves matches. A wildcard subject is one entry. |
+| Raw grant audit | `listTuples(filter, { limit, offset })` | A stored row can be expired. Inherited access need not have a row on the target. |
+| Role editor | `roles.permissionMatrix(tenant)` | Reuse one matrix for all cells. The optional catalog adds a read. |
+| Batch grants | `allowMany` | One storage write call may use several SQL statements. |
 
-- **`check()` is memoized per call.** Within a single `check()`, each
-  `(subject, relation, object)` subproblem is resolved once and reused. Deep and
-  wide group/hierarchy graphs that share subgraphs resolve in roughly linear
-  time instead of re-traversing exponentially, and **cycles terminate safely**
-  (a membership loop no longer hangs or blows the stack). You can model real org
-  graphs without hand-pruning them for performance.
-- Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields.
+A role matrix describes grants **on that tenant**. `getRolePermissions(role)` includes grants across objects. Neither is an effective-access check for a user. Check actions before executing them, including actions hidden in the UI.
 
-Use `withReadScope` or `checkMany` for multiple checks in one request.
+## 2. Batch a page where the IDs are known
 
-## Performance Factors
+Fetch a bounded candidate page in application order, scoped by tenant. Pass bare identifiers, with trusted attributes in `context`. Avoid one HTTP call, ORM fetch or authorization reader per row.
 
-| Factor | Impact | Solution |
-|--------|--------|----------|
-| Group nesting depth | Medium | Memoized, but still costs DB round trips — keep reasonable |
-| Hierarchy depth | Medium | Configure `defaultCheckDepth` (default 20) |
-| Tuple count | Medium | Regular cleanup, good indexes |
-| Query patterns | High | Proper database indexes |
-| Large result sets | Medium | Paginate `listTuples` / `listAccessibleObjects` |
-| Caching | High | Add caching layer (memoization is per-call only) |
+```ts
+// rows is a bounded page of { id }. who and context come from the server.
+const actions = ["view", "edit"] as const;
+const flags = await authz.checkMany(
+  rows.flatMap(({ id }) =>
+    actions.map(canThey => ({
+      who, canThey, onWhat: { type: "document" as const, id }, context,
+    })),
+  ),
+);
+const allowed = rows.flatMap(({ id }, i) =>
+  flags[2 * i] ? [{ id, canEdit: flags[2 * i + 1] }] : [],
+);
+```
 
-## Database Indexes
+Fetch approved details with a single tenant-constrained query per bounded ID set and restore page order. If you already fetched rows, filter on the server before serialization. Filtering can yield a short page. Advance an opaque cursor past the last candidate examined, including denied rows. Bound work per request if few candidates match. Keep validating mutations on the server.
 
-### Essential Indexes
+Use `withReadScope` when the same request also needs another operation, such as an explanation for a selected row. Await all work before returning from the callback. Share the application client and pool across requests. Never retain a scope, transaction or resolved permission for the next request. Start a new scope after a write.
+
+- Put immutable trusted `context` on each question. Reuse the same object reference when attributes are identical within a batch. Set `preload`, `consistency` and `contextualTuples` once for the batch or scope. Scope operations take no individual read options.
+- Standalone `check`, `checkOrThrow` and resolved list, count and existence queries take read options inline. `explain` takes them as its second argument. Raw `listTuples` only takes a filter and pagination.
+- Treat `contextualTuples` as trusted, additive grants. They neither mask revoked facts nor bypass storage. Include `condition` on restricted tuples. Prefer the caller's transaction for uncommitted writes.
+- Fixed-TTL decision caches can outlive revocation, membership changes or expiry. Even a cache key containing the user, object and action omits tenant, context, time and the graph version. Prefer the scoped reader. In application indexes encode bare identities with `JSON.stringify([type, id])` to avoid delimiter collisions.
+
+## 3. Decide between a graph listing and a raw page
+
+Use a graph listing to discover accessible records when your application does not already have candidates. Limit by `ofType` and optionally `canThey` to return what is needed. Both graph listings resolve and order matches before applying `limit` and `offset`. Small pages can still visit the entire reachable graph. Avoid repeatedly listing to count or repeatedly counting when the complete result is already available.
+
+- Without field-level types, listings expand reachable paths. With field-level types, listings gather candidates and verify access. Some wildcard group lookups and discovery through field-enabled parents can require a relation-wide read.
+- `maxDepth` on `listAccessibleObjects` bounds group membership expansion only. `defaultCheckDepth` bounds overall path depth. Lowering either can change the answer. Keep the intended depth and `maxDepthBehavior` when comparing timings.
+- For raw `authz.listTuples`, a string `relation` or no relation delegates pagination to `findTuples`. A relation array matches **any** listed relation. An empty array matches nothing and a single distinct relation uses the ordinary storage path. With multiple relations, exactly one bare endpoint, no condition filter and a batch-capable adapter, the engine can send the relation set to `findTuplesBatch`. Otherwise it loads rows matching the remaining filters and filters multiple relations locally. This can load the entire table without an endpoint. Multiple distinct relations always paginate in memory. For example, `authz.listTuples({ object: doc, relation: ["owner", "editor"] })` selects either role. Stable sort order cannot prevent page drift during writes. Deep offsets can be costly. Use a snapshot or a storage-specific cursor for consistent exports.
+
+## 4. Inspect the read path and indexes
+
+Direct checks are anchored on an object. They should avoid loading every unrelated grant held by the actor. Membership and parent lookups use subject and relation. Shared ranges are read once per reader. When the installed adapter implements [`findTuplesBatch`](CUSTOM-ADAPTERS.md#batch-lookups), compatible lookups can use bounded sets of IDs and filter relations. Different types, later graph levels and unsupported adapters can still produce multiple reads. Preserve batch support on transaction clients, decorators and snapshot readers.
 
 ```prisma
-model PolizyTuple {
-  // ... fields ...
-
-  // REQUIRED: Unique constraint — also the upsert target for idempotent writes
-  @@unique([subjectType, subjectId, relation, objectType, objectId])
-
-  // RECOMMENDED: Subject lookups (findObjects) — "what does this subject have?"
-  @@index([subjectType, subjectId, relation])
-
-  // RECOMMENDED: Object lookups (findSubjects) — "who has this object?"
-  @@index([objectType, objectId, relation])
-}
+@@unique([subjectType, subjectId, relation, objectType, objectId])
+@@index([objectType, objectId, relation])
+@@index([relation, id])
 ```
 
-These two indexes are exactly the hot paths `check()` walks. Since 0.6.1, the
-engine reads storage only through `findTuples` (using filter shapes `{ object }`,
-`{ subject, relation }`, `{ subject }`, `{ relation }`, and `{}` for `preload`),
-keying each read on the side whose size is bounded, as Zanzibar-style resolvers do:
+The unique key also supports its leading subject columns. The object index serves reverse lookups. The relation index helps selective relation reads and ordered pages. The optional catalog's `@@unique([tenant, key])` also serves tenant lists. Check plans before adding a shorter prefix index. Extra indexes cost space and write time. Preserve tuple identity and the reverse lookup path.
 
-- **Object-anchored** (`objectType, objectId`): the direct-grant lookup reads
-  *everything on the checked object* — every relation and subject, wildcard
-  grants included — in one query. Bounded by who was granted access to that
-  one thing.
-- **Subject + relation** (`subjectType, subjectId, relation`): group
-  memberships ("which groups is this subject in?") and parent links ("what is
-  this object's parent?"). Bounded by the subject's groups or parents.
-
-On a schema with direct relations plus one hierarchy (e.g., `property -> account`),
-measured storage reads per `check()` are: direct allow = 1, allow via parent
-account = 3, deny = 4, and with `preload: true` = 1 (`findTuples({})`). A check
-never reads a subject's whole tuple set, so a prolific creator who owns thousands
-of objects costs the same to check as a user who owns three. The case to watch
-is the mirror image: an object with thousands of *individually named* subjects is
-read whole on every check that touches it. Grant such audiences through a group
-instead. Each distinct read happens once per operation (and `explain()` inside
-`withReadScope` shares the scope's cached reads with `check()`), so the index
-quality of these two queries dominates check latency.
-
-### High-Volume Indexes
-
-```prisma
-model PolizyTuple {
-  // ... fields ...
-
-  // For listAccessibleObjects
-  @@index([objectType, relation])
-
-  // For group membership queries
-  @@index([relation, objectType, objectId])
-
-  // For finding all user permissions
-  @@index([subjectType, subjectId])
-
-  // For finding all resource permissions
-  @@index([objectType, objectId])
-}
-```
-
-### SQL Index Creation
+Run representative **read-only** plans on development or staging data. Adapt identifiers to your mapping. PostgreSQL example for a document page and a membership lookup follows.
 
 ```sql
--- PostgreSQL
-CREATE INDEX CONCURRENTLY idx_tuple_subject
-ON polizy_tuple(subject_type, subject_id, relation);
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM "PolizyTuple"
+WHERE "objectType" = 'document' AND "objectId" IN ('doc1', 'doc2')
+  AND "relation" IN ('viewer', 'editor', 'owner')
+ORDER BY "id";
 
-CREATE INDEX CONCURRENTLY idx_tuple_object
-ON polizy_tuple(object_type, object_id, relation);
-
--- Covering index for common query
-CREATE INDEX CONCURRENTLY idx_tuple_check
-ON polizy_tuple(subject_type, subject_id, relation, object_type, object_id);
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM "PolizyTuple"
+WHERE "subjectType" = 'user' AND "subjectId" = 'alice'
+  AND "relation" = 'member'
+ORDER BY "id";
 ```
 
-## Query Analysis
+Compare actual rows, rows discarded, sort or spill costs and buffer reads. A sequential scan can be reasonable on a tiny table or a common relation. A selective index cannot fix returning an entire large audience. Use a shared group for users with identical access lifecycles and hierarchy links for actual inheritance. Copying grants to users as a shortcut can keep access alive after membership revocation.
 
-### Identify Slow Queries
+## 5. Price preload and snapshots separately
 
-```sql
--- PostgreSQL: Enable slow query logging
-ALTER SYSTEM SET log_min_duration_statement = 100;  -- Log queries > 100ms
-SELECT pg_reload_conf();
+Start with on-demand reads. `preload: true` loads **all tuples visible to the adapter** via `findTuples({})` and builds indexes in process. A small page, tenant ID in an object, or check context does not restrict visibility. Try preload when a tenant-scoped store fits in memory at peak concurrency and round trips dominate. Include transfer, decoding and indexing in the measurement.
 
--- Check query plan
-EXPLAIN ANALYZE
-SELECT * FROM polizy_tuple
-WHERE subject_type = 'user'
-AND subject_id = 'alice'
-AND relation = 'member';
-```
+Default reads may span different database states. `consistency: "strong"` uses optional `withSnapshot` and otherwise falls back to live reads. For a root PostgreSQL Prisma client configure `snapshotIsolationLevel: "RepeatableRead"`. For transaction-local row-level security or uncommitted data use `PrismaAdapter(tx)` and `PrismaRoleCatalog(tx)` inside the same transaction. Its isolation level governs every read. At `READ COMMITTED` successive statements can differ. Avoid unrelated I/O inside a transaction. See [Prisma transactions](PRISMA-ADAPTER.md#transactions).
 
-### Common Slow Query Patterns
+## 6. Bound writes and maintenance
 
-| Pattern | Cause | Fix |
-|---------|-------|-----|
-| Sequential scan | Missing index | Add appropriate index |
-| Many round trips | Wide reachable set / deep nesting | Reduce nesting; one round trip per unique node |
-| Large result sets | No pagination | Page with `{ limit, offset }` |
-| Condition evaluation | Many expired tuples | Cleanup old tuples |
-
-## Reducing Group Nesting
-
-### Problem
-
-Each *distinct* group/parent in the reachable set costs a storage lookup. 0.3.0
-memoization means a shared group is only visited **once per check** (no
-exponential re-traversal of diamonds, and cycles terminate), so the cost is
-proportional to the number of *unique* nodes reachable, not the number of paths:
-
-```
-User in 2 groups, each in 2 more, etc.:
-  ~one findObjects per unique subject node +
-  ~one findSubjects per unique group/parent node visited
-```
-
-The remaining cost is DB round trips, one per unique node. Flatter graphs and
-fewer unique ancestors still mean fewer round trips.
-
-### Solution
-
-Keep organizational structure flat:
-
-```typescript
-// ❌ Bad: Deep hierarchy
-user → team → department → division → region → country
-
-// ✅ Good: Flat structure
-user → team → organization
-```
-
-### Alternative: Direct Grants
-
-For performance-critical paths, use direct grants:
-
-```typescript
-// Instead of relying on group traversal
-await authz.addMember({ member: alice, group: engineering });
-await authz.addMember({ member: engineering, group: company });
-await authz.allow({ who: company, toBe: "viewer", onWhat: resource });
-
-// Grant directly for hot paths
-await authz.allow({ who: alice, toBe: "viewer", onWhat: resource });
-```
-
-## Caching Strategies
-
-Use `withReadScope` to share tuple reads while rendering one response. Open a fresh scope after writes. Each check can supply its own context.
-
-```typescript
-const permissions = await authz.withReadScope(async (scope) => {
-  const who = { type: "user", id: "alice" } as const;
-  const onWhat = { type: "document", id: "doc1" } as const;
-  const view = await scope.check({ who, canThey: "view", onWhat });
-  const edit = await scope.check({ who, canThey: "edit", onWhat });
-  return { view, edit };
-});
-```
-
-A cached decision can outlive a revocation or a grant's time window. Group and parent changes can affect many subjects and objects. A fixed TTL or clearing only the edited tuple's key can leave stale grants in an application cache.
-
-### Representing identity in an application index
-
-A type of `a:b` with ID `c` and a type of `a` with ID `b:c` both produce `a:b:c` under delimiter concatenation. Encode the pair as separate values.
-
-```typescript
-const objectKey = (object: { type: string; id: string }) =>
-  JSON.stringify([object.type, object.id]);
-```
-
-This key identifies a bare object only. A decision can also depend on the actor, action, extra object properties, context, contextual tuples, time and the database view. Use the scope above to let the engine account for those differences.
-
-## Batch Operations
-
-### Parallel Permission Grants
-
-```typescript
-// ❌ Slow: Sequential
-for (const user of users) {
-  await authz.allow({ who: user, toBe: "viewer", onWhat: doc });
-}
-
-// ✅ Fast: Parallel
-await Promise.all(
-  users.map(user =>
-    authz.allow({ who: user, toBe: "viewer", onWhat: doc })
-  )
+```ts
+// users is one bounded input batch of independent grants.
+await authz.allowMany(
+  users.map(who => ({ who, toBe: "viewer" as const, onWhat: doc })),
 );
 ```
 
-### Bulk Writes (Custom Adapter)
+Use `allowMany` to validate all grants before the write. Keep batches within database bind limits and the transaction budget. Separate calls can commit independently. Bind all changes to the same transaction when atomicity matters. A repeated triple updates its condition only if supplied. Preserve existing restrictions when extending a time window. Supplying a new condition replaces the whole prior condition. Benchmark explicit replacements separately. Replaying a condition can still require an upsert for each existing Prisma key, even if the values are identical.
 
-```typescript
-// If using custom adapter with bulk support
-await storage.write(
-  users.map(user => ({
-    subject: user,
-    relation: "viewer",
-    object: doc,
-  }))
-);
-```
+Use one exact `disallowAllMatching` filter for a set with identical revocation criteria. With `who`, `onWhat` matches the object. Without `who`, it matches either endpoint. Check that this matches the intended scope, especially with group and hierarchy links.
 
-## Pagination
+Expired tuples already fail checks. If retention rules permit cleanup, prefer a database maintenance job with a bounded, indexed expiry scan and a guarded delete that rechecks the **current** expiry. Consider a typed expiry projection maintained atomically with the original condition for frequent sweeps. Avoid loading the entire table, offset paging while deleting, or revoking a renewed grant based on an earlier scan. See [time-limited access](../../polizy-patterns/references/TIME-LIMITED.md#expired-permission-cleanup).
 
-`listTuples(filter, { limit, offset })`, `listAccessibleObjects({ ..., limit, offset })`, and `listSubjects({ ..., limit, offset })` accept pagination. Use them for admin/audit views and any background sweep — never load an unbounded list into memory.
+## 7. Verify the change
 
-```typescript
-// One page of a user's tuples
-const page = await authz.listTuples(
-  { subject: { type: "user", id: "alice" } },
-  { limit: 50, offset: 0 },
-);
-
-// Page through accessible documents
-const { accessible } = await authz.listAccessibleObjects({
-  who: { type: "user", id: "alice" },
-  ofType: "document",
-  limit: 100,
-  offset: 0,
-});
-
-// Page through subjects that can view a document (ordered deterministically)
-const subjects = await authz.listSubjects({
-  canThey: "view",
-  onWhat: { type: "document", id: "doc1" },
-  limit: 50,
-  offset: 0,
-});
-```
-
-Pages are returned in a stable order, so `offset`-stepping does not overlap or skip rows. Note that `listSubjects` applies the limit and offset after a deterministic sort of the results. Corresponding count APIs like `countSubjects` and `countAccessibleObjects` are always unpaginated and return the total count.
-
-## Cleanup Strategies
-
-### Remove Expired Tuples
-
-Page through tuples instead of loading them all at once:
-
-```typescript
-async function cleanupExpiredTuples(): Promise<number> {
-  const now = new Date();
-  const pageSize = 500;
-
-  // Pass 1: page through and collect expired tuples (read-only, so offsets are
-  // stable). Pass 2: delete. This avoids offsets shifting mid-scan as you delete.
-  const expired: Array<{ subject: any; relation: string; object: any }> = [];
-  for (let offset = 0; ; offset += pageSize) {
-    const page = await authz.listTuples({}, { limit: pageSize, offset });
-    if (page.length === 0) break;
-    for (const t of page) {
-      if (t.condition?.validUntil && t.condition.validUntil < now) {
-        expired.push({ subject: t.subject, was: t.relation, object: t.object } as any);
-      }
-    }
-  }
-
-  for (const t of expired) {
-    await authz.disallowAllMatching({ who: t.subject, was: t.was, onWhat: t.object });
-  }
-  return expired.length;
-}
-
-// Run daily
-setInterval(cleanupExpiredTuples, 24 * 60 * 60 * 1000);
-```
-
-> For large tables, prefer the **Direct SQL Cleanup** below — a single
-> `DELETE ... WHERE validUntil < NOW()` is far cheaper than reading every tuple
-> through the adapter.
-
-### Direct SQL Cleanup
-
-```sql
--- Delete expired tuples
-DELETE FROM polizy_tuple
-WHERE condition->>'validUntil' IS NOT NULL
-AND (condition->>'validUntil')::timestamp < NOW();
-
--- Delete orphaned tuples (resource deleted)
-DELETE FROM polizy_tuple pt
-WHERE pt.object_type = 'document'
-AND NOT EXISTS (
-  SELECT 1 FROM documents d WHERE d.id = pt.object_id
-);
-```
-
-## Monitoring
-
-### Metrics to Track
-
-```typescript
-// Track check latency
-const checkStart = performance.now();
-const result = await authz.check(params);
-const latency = performance.now() - checkStart;
-
-metrics.histogram("polizy.check.latency_ms", latency);
-metrics.counter("polizy.check.total", 1);
-metrics.counter(`polizy.check.result.${result}`, 1);
-```
-
-### Alert Thresholds
-
-| Metric | Warning | Critical |
-|--------|---------|----------|
-| Check latency (p99) | > 50ms | > 200ms |
-| Tuple count | > 1M | > 10M |
-| Cache hit rate | < 80% | < 50% |
-| Group depth exceeded | > 0/day | > 10/hour |
-
-## Benchmarking
-
-```typescript
-import { performance } from "perf_hooks";
-
-async function benchmark() {
-  const iterations = 1000;
-  const results: number[] = [];
-
-  // Warmup
-  for (let i = 0; i < 100; i++) {
-    await authz.check({ who: alice, canThey: "view", onWhat: doc });
-  }
-
-  // Measure
-  for (let i = 0; i < iterations; i++) {
-    const start = performance.now();
-    await authz.check({ who: alice, canThey: "view", onWhat: doc });
-    results.push(performance.now() - start);
-  }
-
-  results.sort((a, b) => a - b);
-
-  console.log({
-    min: results[0],
-    max: results[results.length - 1],
-    median: results[Math.floor(results.length / 2)],
-    p95: results[Math.floor(results.length * 0.95)],
-    p99: results[Math.floor(results.length * 0.99)],
-    avg: results.reduce((a, b) => a + b, 0) / results.length,
-  });
-}
-```
-
-## Benchmarks at scale
-
-The `examples/scale-benchmark` app drives polizy over tens of thousands of tuples
-to demonstrate how each operation scales. **Absolute numbers are
-machine-dependent — the scaling characteristics are the point.** Run the example
-yourself to get figures for your own hardware and storage adapter.
-
-- **`check()` / `explain()` are ~constant-time in table size.** A check touches
-  only the query's subgraph — the checked object's tuples, its parent chain and
-  the subject's memberships — not the whole table, so latency holds steady as
-  the store grows — roughly **~1ms at both ~7k and ~35k tuples**. Growing the
-  tuple count does not slow an individual check, and neither does the number of
-  unrelated tuples the *subject* holds (0.6.1+): reads are keyed on the object,
-  so a user who owns 10,000 things checks as fast as one who owns 10.
-- **`checkMany()` is ~3x faster than N separate `check()` calls.** It shares a
-  single reader across the batch instead of re-establishing one per check. Prefer
-  it whenever you have a list of permission questions to answer together.
-- **Listing cost depends on the schema.** Without field-level types, listings follow the reachable graph. With field-level types, the engine gathers candidates and verifies them individually. If an object listing reaches a field-enabled parent, it can read all links for each hierarchy relation once to find children linked through fields. Index both subject and object lookups. For field-enabled schemas, measure the cost of reading each hierarchy relation as well.
-- **`someoneCan` short-circuits**; **`countSubjects` / `countAccessibleObjects`
-  compute the full set today** (`O(reachable)`), so they cost about the same as
-  the corresponding list call.
-- **`ReadOptions` (including `preload` and `consistency`) are uniform across all read operations.** The option object `{ consistency?: "default"|"strong"; contextualTuples?; preload?: boolean }` is supported on `check`, `checkMany` (shared batch-wide, per-request not supported), `checkOrThrow`, `explain`, `listSubjects`, `listAccessibleObjects`, `someoneCan`, `countSubjects`, `countAccessibleObjects`, and `withReadScope` (scope-wide). Operations executed within `withReadScope` accept no per-operation read options since they share a single reader (and `explain()` inside `withReadScope` shares cached reads with `check()`).
-- **`preload: true` fetches every visible tuple in one `findTuples({})` call.** The whole check then resolves in memory against one statement-level snapshot even under `READ COMMITTED`. This helps when RLS or a tenant-scoped store keeps the visible set small (or round-trips dominate), and hurts on a large shared table where per-subgraph reads are smaller.
-- **`contextualTuples` are merged, not bypassed.** Contextual tuples are merged with stored tuples for that call; they do not skip storage reads (a check satisfied by contextual tuples still reads storage — 1 read in the direct+hierarchy measurement).
-- **`consistency: "strong"` and transaction clients:** On a root Prisma client, `withSnapshot` opens a new interactive transaction on a separate connection, so it does not see uncommitted writes or session-local RLS settings (`SET LOCAL` / `set_config`). Pass `PrismaAdapter(tx)` to check inside your own transaction: `"strong"` then runs directly on `tx` (under `REPEATABLE READ`, the caller's transaction provides one snapshot; under `READ COMMITTED`, each statement sees latest commits, or add `preload: true` for one read).
-
-See `examples/scale-benchmark` for the playground that produces these findings
-(run it **in-memory** — an IndexedDB-backed PGlite measures the browser's disk
-I/O, ~100× the engine's actual cost, not polizy).
-
-## Best Practices Summary
-
-1. **Index the two hot paths** - `(subjectType, subjectId, relation)` and
-   `(objectType, objectId, relation)`; keep the `@@unique` for idempotent writes.
-2. **Trust memoization, still bound depth** - No exponential blow-up and cycles
-   terminate, but each unique node is one round trip; configure
-   `defaultCheckDepth` (default 20).
-3. **Share reads** with `withReadScope` or `checkMany` within a request.
-4. **Start a fresh scope** after changes to grants, memberships or parents.
-5. **Batch + idempotent writes** - Use `allowMany` / `storage.write` in bulk;
-   re-grants upsert, they don't duplicate.
-6. **Paginate reads** - `listTuples` / `listAccessibleObjects` take
-   `{ limit, offset }`. A small page can still require traversing the full result set.
-7. **Clean up regularly** - Remove expired tuples (prefer direct SQL at scale).
-8. **Monitor actively** - Track latency and depth warnings.
+- Compare behavior with individual checks under the same graph, context and time window. Include direct and inherited allows, denials, revocation, wildcard subjects, conditional memberships, field inheritance and separate tenants.
+- Record adapter calls **and** actual SQL statements, transferred rows, p50/p95, pool waits and peak memory. Compare one and many requests, warm and cold. Keep logs free of user IDs and predicates.
+- Grow unrelated rows separately from fan-out, depth and page size. Include a user with many unrelated grants and an object with many links. A single read can move more data than several targeted reads.
+- Validate custom adapters with `polizy/storage-tests` and compare batch results against individual lookups. Add query-count or rows-read tests for your hot route. In a built checkout run `pnpm --filter example-scale-benchmark queries` to count statements and returned rows on PGlite, then `pnpm --filter example-scale-benchmark bench small throw` for timing with the library's default depth mode. Repeat on your actual database.

@@ -30,7 +30,7 @@ Here is a generic Express-style middleware:
 import { Request, Response, NextFunction } from "express";
 import { authz } from "./authz-system"; // Your initialized AuthSystem instance
 
-export function authorize(action: string, objectType: string) {
+export function authorize(action: "view" | "edit", objectType: "document") {
   return async (req: Request, res: Response, next: NextFunction) => {
     // 1. Resolve subject from the authenticated session
     const userId = req.user?.id; 
@@ -118,3 +118,25 @@ This pattern applies cleanly to other frameworks (such as NestJS, Fastify, Next.
 - **Next.js Route Handlers**: Resolve the user session using your auth provider (e.g. Auth0, Clerk, or NextAuth), invoke `check()` or `checkOrThrow()`, and return `new NextResponse("Forbidden", { status: 403 })` or let the global error boundary catch `NotAuthorizedError`.
 - **NestJS Guards**: Inject your `AuthSystem` provider into a custom Guard, fetch the request metadata, run the check, and return `boolean` or throw `ForbiddenException`.
 - **Fastify Hook**: Add an `onRequest` or `preHandler` hook that extracts parameters, validates access via polizy, and calls `reply.code(403).send(...)`.
+
+## 4. List and dashboard handlers
+
+Reuse your database pool and root `AuthSystem` across requests. For a list endpoint, batch the server-side checks before serializing rows. Avoid making a separate HTTP request for every button. If a transaction supplies tenant settings, use its transaction-bound adapter inside the callback.
+
+```ts
+// rows is a bounded, tenant-scoped candidate page.
+const access = await authz.checkMany(
+  rows.flatMap(({ id }) => {
+    const onWhat = { type: "document" as const, id };
+    return [
+      { who, canThey: "view" as const, onWhat, context },
+      { who, canThey: "edit" as const, onWhat, context },
+    ];
+  }),
+);
+const visible = rows.flatMap(({ id, title }, i) =>
+  access[2 * i] ? [{ id, title, canEdit: access[2 * i + 1] }] : [],
+);
+```
+
+UI flags are hints. Check the action again in the mutation handler. Use a [read scope](../performance/read-scopes.md) when different operations share a request. Avoid caching final decisions across requests. See [page filtering](../performance/overview.md#batch-at-the-request-boundary) for cursor handling.

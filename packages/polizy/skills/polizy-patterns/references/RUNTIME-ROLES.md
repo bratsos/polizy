@@ -11,12 +11,11 @@ app's known action vocabulary).
   ("Front Desk", "Accountant", "Manager") from a fixed set of permissions
 - An admin settings screen with a click-to-toggle permissions matrix
 - Per-tenant role divergence: same role name, different permissions per customer
-- Any "roles are just named bundles of existing permissions" requirement
+- Named bundles of declared permissions
 
 ## The Key Idea: Roles as Data
 
-This is the canonical Zanzibar "roles as data" pattern (one level of
-indirection). A custom role is **pure tuples** on the unchanged engine:
+Each role connects subjects to capabilities through two kinds of tuples.
 
 ```
 user --assignee(group)--> role --cap_<action>(direct)--> resource
@@ -30,19 +29,14 @@ user --assignee(group)--> role --cap_<action>(direct)--> resource
   workspace's resources (so a role granted on the workspace reaches every booking
   in it).
 
-Because roles are tuples, **no new storage tables are required for the roles
-themselves**, and checking a custom role is the **ordinary `check()`** — there is
-no new verb. (An optional `PolizyRole` catalog table is metadata only; see
-[Persisting the catalog](#persisting-the-catalog).)
+`check()` reads the assignment and capability tuples. An optional `PolizyRole`
+table stores metadata for role management. See [Persisting the catalog](#persisting-the-catalog).
 
-> **Roles vs. verbs.** Runtime roles are named bundles of *existing* actions —
-> data, no schema change. A genuinely **new permission VERB** with new semantics
-> is a schema change (true in polizy and every ReBAC system). See
-> [When NOT to use it](#when-not-to-use-it).
+Runtime roles bundle actions defined in your schema. See [When NOT to use it](#when-not-to-use-it).
 
 ## 1. Add the Role Scaffold
 
-`withRoleScaffold(schema, opts)` merges a generic role scaffold into an existing
+`withRoleScaffold(schema, opts)` merges a generic role scaffold into your
 schema **while preserving its literal types**. It adds, once:
 
 - a `role` object type,
@@ -109,21 +103,12 @@ relation exists — so a role holding `cap_view_bookings` on a resource resolves
 | `capPrefix` | `"cap_"` | Prefix for the per-action capability relations. |
 
 `withRoleScaffold` throws a `SchemaError` if: the `assignee` relation name
-collides with an existing relation, a `cap_<action>` relation collides, or a
+collides with another relation, a `cap_<action>` relation collides, or a
 `grantable` action is not present in `actionToRelations`.
 
 ## 2. Create the AuthSystem
 
-The engine is unchanged — construct it as usual. The one thing to know: the
-scaffold adds a **second** group relation (`assignee`), so if your app already had
-exactly one group relation (`member` above), inference is now ambiguous **only**
-if you don't account for it. The scaffold's `assignee` relation is
-**auto-excluded from group inference**, so a schema that had exactly one group
-relation keeps inferring it (this is why the scaffold is non-breaking).
-
-If you still want to be explicit — or you had more than one group relation — set
-`defaultGroupRelation` so `addMember`/`removeMember` know which relation to use
-when no `as` is given:
+The scaffold excludes its reserved `assignee` relation from group inference. If you have multiple eligible group relations, pass `as` on each call or configure `defaultGroupRelation` for `addMember` and `removeMember`.
 
 ```typescript
 import { AuthSystem, InMemoryStorageAdapter } from "polizy";
@@ -131,8 +116,7 @@ import { AuthSystem, InMemoryStorageAdapter } from "polizy";
 const authz = new AuthSystem({
   storage: new InMemoryStorageAdapter(),
   schema,
-  // Keep the app's own `member` relation inferred for addMember without `as`.
-  // (The scaffold's `assignee` is auto-excluded from group inference.)
+  // Set an explicit default for addMember and removeMember.
   defaultGroupRelation: "member",
 });
 ```
@@ -144,8 +128,7 @@ construction. The scaffold's `role` type is automatically added to
 
 ## 3. RoleRegistry: defineRole / assignRole
 
-`RoleRegistry` is typed, ergonomic sugar over the existing write APIs — it adds
-no new engine concepts.
+`RoleRegistry` provides typed methods to define and assign roles.
 
 ```typescript
 import { RoleRegistry } from "polizy";
@@ -188,6 +171,7 @@ await roles.revokeFromRole(frontDesk, "issue_refunds");
 The matrix reads capability tuples on the tenant and consults the optional catalog for role names and labels. A cataloged role granted access only to a booking has an empty `can` set in the workspace matrix. Use `getRolePermissions(role)` to inspect actions across all resources. Use `check()` to evaluate a specific request.
 
 ```typescript
+// Fetch once and reuse across all roles and permissions.
 const matrix = await roles.permissionMatrix(acme);
 // {
 //   permissions: ["view_bookings", "edit_bookings", "issue_refunds", ...],
@@ -208,8 +192,7 @@ for (const perm of matrix.permissions) {
 
 ## 5. Check
 
-Checking a custom role is the **ordinary `check()`** — no new verb, no registry
-call. The user resolves through `assignee` (group) → role → `cap_<action>` (direct).
+`check()` follows `assignee` (group) → role → `cap_<action>` (direct).
 
 For **per-resource** access, the resource must be parented under the tenant the
 caps were granted on, and the action must propagate (set up in step 1):
@@ -268,8 +251,7 @@ runtime string.
   for convenience) so a role can't be confused with an ordinary resource. Build
   one deterministically with `roleRef(tenant, name)`. Most IDs use
   `` `${tenant.type}:${tenant.id}/${name}` ``. When the tenant type contains `:` or `/`,
-  the registry encodes the tenant pair before appending the role name. Audit and
-  rebuild affected roles from trusted tenant records before upgrading. The name
+  the registry encodes the tenant pair before appending the role name. The name
   must be non-empty. Neither the name nor the tenant ID may contain `/`.
 
   ```typescript
@@ -328,6 +310,8 @@ await authz.check({
 
 ## Deleting & Inspecting Roles
 
+Use a single matrix for the grid. Its tenant capability query can use `findTuplesBatch` to avoid transferring unrelated child links. A configured catalog adds a separate lookup for labels and empty roles. If changes must be atomic, bind storage and catalog to the same transaction.
+
 Registries sharing one catalog instance serialize `assignRole` and `deleteRole` for the same role. If writers use separate catalog instances or processes, coordinate them in the database. A shared table alone does not provide this ordering.
 
 `deleteRole` cascades the role's **capabilities first, then its memberships**, and
@@ -376,22 +360,20 @@ const roles = new RoleRegistry(authz, schema, {
 });
 ```
 
-For production with Prisma, use `PrismaRoleCatalog` from `polizy/prisma-storage`,
-backed by a new optional `PolizyRole` model:
+Use `PrismaRoleCatalog` with the same client as the tuple adapter. See
+[Prisma setup](../../polizy-storage/references/PRISMA-ADAPTER.md) for client and model definitions.
 
 ```typescript
-import { PrismaClient } from "@prisma/client";
+import { prisma } from "./prisma";
 import { RoleRegistry } from "polizy";
 import { PrismaRoleCatalog } from "polizy/prisma-storage";
-
-const prisma = new PrismaClient();
 
 const roles = new RoleRegistry(authz, schema, {
   catalog: PrismaRoleCatalog(prisma),
 });
 ```
 
-Add the model to your `schema.prisma` (alongside `PolizyTuple`) and migrate:
+For Prisma 6 and 7, include `PolizyRole` alongside `PolizyTuple` in `schema.prisma`.
 
 ```prisma
 // Optional catalog for the runtime-roles feature (RoleRegistry + PrismaRoleCatalog).
@@ -405,7 +387,6 @@ model PolizyRole {
   actions Json // string[] of granted action names (denormalized cache)
 
   @@unique([tenant, key])
-  @@index([tenant])
 }
 ```
 
@@ -415,16 +396,8 @@ You can also implement the `RoleCatalogStore` interface yourself (4 methods:
 
 ## When NOT to Use It
 
-The scaffold covers runtime roles built from the **known, type-safe action
-vocabulary** — the common case (a permissions matrix: new columns/roles, fixed
-rows/permissions).
-
-It does **not** let end users invent a brand-new permission **verb** with new
-semantics. Adding a `view_payroll` action that no existing action expresses is a
-**schema change** (new entry in `actionToRelations`, possibly new relations and
-propagation), not runtime data — true in polizy and in every ReBAC system. If you
-find yourself wanting users to define new *permissions* (not new *bundles* of
-existing permissions), that belongs in the schema, with a deploy. See
+Runtime roles group declared actions. If payroll needs independent authorization,
+define a distinct `view_payroll` action in `actionToRelations`. See
 [polizy-schema](../../polizy-schema/SKILL.md).
 
 ## Best Practices

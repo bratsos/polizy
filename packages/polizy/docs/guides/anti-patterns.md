@@ -29,7 +29,7 @@ await authz.addMember({ member: alice, group: engineeringTeam });
 **Why it's bad:**
 - Creates N tuples instead of 1
 - Hard to audit ("who has access?" requires scanning all users)
-- When someone joins the team, you must remember to add all existing permissions
+- When someone joins the team, you must remember to recreate each grant
 - When someone leaves, you must find and remove all their permissions
 
 ### Anti-Pattern: Deep Group Hierarchies
@@ -152,18 +152,16 @@ for (const action of actions) {
 
 **Do this instead:**
 ```typescript
-// For a single resource, use listAccessibleObjects or batch checks
-const result = await authz.listAccessibleObjects({
-  who: user,
-  ofType: "document"
-});
-
-const docAccess = result.accessible.find(a => a.object.id === document.id);
-const permissions = docAccess?.actions ?? [];
+// Check the known object directly. The questions share one reader.
+const actions = ["view", "edit", "delete", "share", "comment"] as const;
+const flags = await authz.checkMany(
+  actions.map(canThey => ({ who: user, canThey, onWhat: document })),
+);
+const permissions = Object.fromEntries(actions.map((action, i) => [action, flags[i]]));
 ```
 
 **Why it's bad:**
-- N sequential database round trips
+- Separate readers repeat overlapping queries
 - Latency adds up quickly
 - Redundant work (group expansion done N times)
 
@@ -297,7 +295,7 @@ await authz.allow({ who: user, toBe: "admin", onWhat: resource });
 // Grant the minimum access needed
 await authz.allow({ who: user, toBe: "viewer", onWhat: resource });
 
-// Upgrade only when necessary
+// Elevate access only when necessary
 await authz.allow({ who: user, toBe: "editor", onWhat: resource });
 ```
 
@@ -317,7 +315,7 @@ await authz.addMember({ member: teamB, group: teamA }); // Circular!
 ```
 
 **Why it's bad:**
-- Creates infinite loops in permission checks
+- Introduces unnecessary traversal paths
 - Polizy handles this with visited tracking, but it's confusing
 - Unclear which group is the "parent"
 

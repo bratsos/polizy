@@ -152,6 +152,7 @@ Shipped migration guides:
 - [`migrate-0.5-to-0.6.md`](./migrate-0.5-to-0.6.md)
 - [`migrate-0.6-to-0.7.md`](./migrate-0.6-to-0.7.md)
 - [`migrate-0.7-to-0.8.md`](./migrate-0.7-to-0.8.md)
+- [`migrate-0.8-to-0.9.md`](./migrate-0.8-to-0.9.md) covers batched reads, bulk writes, optional indexes and verification.
 
 ## Step 4 — Build the ordered migration chain
 
@@ -246,8 +247,11 @@ Tick-box recap of the required actions.
 When publishing a new minor/major version of `polizy`:
 
 1. Write `skills/polizy/migrations/migrate-PREV-to-CURRENT.md` **before** tagging.
-2. Align `metadata.version` in all six `SKILL.md` files with the package release and check the capabilities heading.
+2. Align `metadata.version` in all six `SKILL.md` files with the package release.
 3. Keep `"skills"` in the package's `files` array and keep the **full**
    `migrations/` history in the published package — consumers need every step to
    walk multi-version upgrades.
-4. List the new guide above and check the upgrade links in the README and the packaged skills.
+4. List the new guide above and verify that the main skill routes upgrades here.
+5. Keep published migration guides unchanged. Document each change in the guide
+   for the release that introduces it. Keep general documentation and skills
+   focused on current usage.

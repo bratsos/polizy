@@ -49,10 +49,10 @@ await authz.disallowAllMatching({
 
 ### Scenario C: Deactivating a User (Subject Cleanup)
 
-When a user deactivates their account or is removed from the organization, you can wipe out all of their direct grants across the entire system. Pass only the `who` parameter.
+For account-wide cleanup, pass only `who`. This removes **all outgoing tuples** for the subject, including memberships and role assignments. A single call replaces a query and removal per group. For removal from one tenant, target the intended links explicitly. Public grants still apply to any subject of that type.
 
 ```ts
-// Remove all direct permissions granted to Bob
+// Remove Bob’s outgoing tuples across this store
 await authz.disallowAllMatching({
   who: { type: "user", id: "bob" },
 });
@@ -74,7 +74,7 @@ await authz.removeMember({
 
 :::tip[Multiple Group Relations]
 
-If your schema defines multiple relations between a member and a group, you must pass the `as` parameter to specify which relationship to remove:
+Use `as` to select the specific group relation to remove.
 ```ts
 await authz.removeMember({
   member: { type: "user", id: "carol" },
@@ -82,7 +82,7 @@ await authz.removeMember({
   as: "admin_member",
 });
 ```
-If there is only one relation configured between the subject type and the group type, polizy infers it automatically.
+When `as` is omitted, polizy uses `defaultGroupRelation` or infers the only eligible group relation in the schema. The role scaffold excludes `assignee` from inference.
 
 :::
 
@@ -102,7 +102,7 @@ await authz.removeParent({
 
 :::tip[Multiple Hierarchy Relations]
 
-Similar to groups, if there are multiple hierarchical relations possible between the child and parent, specify which one to remove using the `as` parameter:
+To disambiguate hierarchy relations, use `as` or configure `defaultHierarchyRelation`.
 ```ts
 await authz.removeParent({
   child: { type: "document", id: "doc2" },

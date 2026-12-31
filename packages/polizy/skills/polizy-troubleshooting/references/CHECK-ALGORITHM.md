@@ -1,7 +1,6 @@
 # The Check Algorithm
 
-Understanding how `authz.check()` evaluates permissions in polizy 0.3.0. This
-mirrors `resolveAccess` in the engine, so debugging matches the real behavior.
+This guide follows `resolveAccess` to show how `authz.check()` evaluates permissions.
 
 ## Overview
 
@@ -65,23 +64,14 @@ onWhat = { type: "note", id: "n1#x" }
 // targets = [ {type:"note", id:"n1#x"} ]   ← no split, no base fallback
 ```
 
-> **0.3.0 change:** field ids are **opt-in**. In 0.2.x and earlier *any* id containing `#`
-> inherited from its prefix. If a `doc1#field` check now denies where it used to
-> allow, the type is missing from `fieldLevelObjects`. See COMMON-ISSUES Issue 6.
+> Field IDs are opt-in. If a base grant fails to authorize `doc1#field`, check that the type appears in `fieldLevelObjects`.
 
 ## Step 3: Direct Grants (and Wildcards)
 
-For each `target` and each required `relation`, look for a tuple
-`(who, relation, target)`:
-
-```sql
--- Pseudo-query, run per target × relation
-SELECT * FROM tuples
-WHERE subject_type = 'user' AND subject_id = 'alice'
-  AND relation = 'owner'        -- then 'editor'
-  AND object_type = 'document'
-  AND object_id = 'doc1#salary' -- then 'doc1' (base)
-```
+For each target and required relation, the engine checks the tuple
+`(who, relation, target)`. These are logical lookups. The reader can reuse
+one object range for multiple subjects and relations. Batch-capable adapters
+can filter the range to the relevant relations and combine multiple object IDs.
 
 Each match's `condition` is evaluated against `context`. The **first valid match
 returns `true`.**
@@ -104,7 +94,7 @@ If no direct/wildcard grant matched, recurse through group memberships:
 
 ```
 For each group relation declared in the schema:
-  Find every (who, groupRelation, <group>) tuple whose condition is valid
+  Find valid memberships for who and everyone(who.type)
   For each such group:
     recurse: resolveAccess(group, action, onWhat, context, depth+1)
     if it returns true → true
@@ -112,8 +102,7 @@ For each group relation declared in the schema:
 
 Two important details:
 
-- **Every** group relation is traversed (0.3.0 supports multiple, e.g. `member`
-  and `orgMember`).
+- The engine traverses every group relation, such as `member` and `orgMember`.
 - The recursion passes the **original `onWhat`**, not the group — so the group's
   own field-base and hierarchy resolution apply. A group can reach a document
   through *its own* folder ancestry, not just direct grants.
@@ -150,7 +139,7 @@ For each target (onWhat and, if applicable, its base):
 
 Key points:
 
-- **Every** hierarchy relation is traversed (0.3.0 supports multiple).
+- **Every** hierarchy relation is traversed.
 - The action can **change** as it climbs: `hierarchyPropagation: { comment:
   ["edit"] }` means "if you can `edit` the parent, you can `comment` on the
   child." The recursion asks the *parent action* on the parent.
@@ -197,10 +186,9 @@ Evaluation:
 Final result: true
 ```
 
-## Memoization & Cycle Safety (0.3.0)
+## Memoization & Cycle Safety
 
-This is the biggest internal change from 0.2.x and earlier. A single `check()` carries one
-traversal state:
+A single `check()` shares state throughout the traversal.
 
 ```typescript
 type ResolveState = {
@@ -210,13 +198,11 @@ type ResolveState = {
 };
 ```
 
-Each `(subject, relation→action, object)` resolves to a **cache key**.
+The engine keys results by subject, action and object.
 
-- **`resolved` (memo).** Once a key is resolved without being influenced by a
-  cycle or depth cutoff, its result is cached. Re-encountering it anywhere in the
-  same check returns instantly. This makes wide/deep group and folder graphs
-  resolve in roughly **linear** time instead of re-traversing shared subgraphs
-  (no more exponential blow-up).
+- **`resolved` (memo).** The engine reuses stable results during a check.
+  Shared paths can benefit from memoization. Deep or cyclic graphs can
+  still require repeated traversal.
 
 - **`visited` (cycle guard).** If a key is already on the current stack,
   re-entering it is a cycle; that branch yields `false` **without** poisoning the
@@ -233,8 +219,8 @@ correctly, and you never get a wrong `false` cached from a cycle.
 const authz = new AuthSystem({
   storage,
   schema,
-  defaultCheckDepth: 20,        // default 20 (was 10 in 0.2.x and earlier)
-  maxDepthBehavior: "throw",    // default "throw" (0.2.x and earlier was a silent false)
+  defaultCheckDepth: 20,
+  maxDepthBehavior: "throw",
 });
 ```
 
@@ -244,7 +230,7 @@ Each group/hierarchy hop increments `depth`. When `depth` exceeds
 - `maxDepthBehavior: "throw"` (default) → throws `MaxDepthExceededError`
   carrying `subject`, `action`, `object`, and `depth`.
 - `maxDepthBehavior: "deny"` → logs via `logger.warn` (if a logger was provided)
-  and returns an *unstable* `false` (not memoized) — the 0.2.x and earlier behavior.
+  and returns an *unstable* `false` for that path. The engine skips memoizing this result.
 
 > A depth cutoff yields an unstable `false` for the same reason a cycle does: it
 > reflects the current stack, not a path-independent answer, so it is never
@@ -273,9 +259,7 @@ rather than aborting the surrounding check. So a grant whose predicate reference
 a context key you forgot to pass simply doesn't apply; the check continues down
 other paths and may still end in `false`.
 
-> **0.3.0 fix:** time conditions stored through the Prisma adapter previously
-> round-tripped as strings and made `check()` throw. Dates are now revived;
-> `toMillis` accepts `Date`, ISO strings, and numbers.
+> The Prisma adapter revives condition dates. Invalid timestamps deny access through the affected tuple.
 
 ## Early Termination
 
@@ -287,13 +271,11 @@ need to exhaust other paths once one succeeds.
 
 | Factor | Impact | Mitigation |
 |--------|--------|------------|
-| Group/hierarchy depth | More recursive hops per check | Keep nesting shallow (2-3); memo absorbs *repeated* nodes, not longer chains |
-| Number of group/hierarchy relations | Each is traversed | Only declare the relations you use |
-| Shared subgraphs (diamonds) | Resolved once thanks to memo | Free in 0.3.0 |
-| Cycles | Terminate via `visited`; cost bounded by `defaultCheckDepth` | Avoid circular groups anyway |
-| Tuple count | Larger index scans per `findTuples` | Ensure DB indexes on `(subject..., relation)` and `(object..., relation)` |
-| Subject with many unrelated tuples (a user who created thousands of objects) | None since 0.6.1 — direct-grant reads are keyed on the *object*, so the subject's other tuples are never loaded | Nothing to do; before 0.6.1 every check loaded the subject's whole set — upgrade |
-| Object with a very large ACL (thousands of individually named subjects) | Every check on it reads the whole ACL | Grant the audience via a group relation instead of one tuple per subject |
+| Group or hierarchy depth | Later hops can require sequential reads | Use meaningful links and preserve the required depth budget |
+| Shared paths | The reader reuses tuple ranges and checks can memoize stable outcomes | Use a request-local scope or batch |
+| Many unrelated grants on the user | A point check targets the object and relevant memberships | Verify index usage on both sides |
+| Large audience or many incoming links | An object read can still transfer many rows | Prefer reusable memberships for genuinely shared grants and expose batch relation filtering |
+| Many known rows | Independent checks repeat queries | Use `checkMany` with the [batch read path](../../polizy-storage/references/CUSTOM-ADAPTERS.md#batch-lookups) |
 
 ## Debugging the Algorithm
 
@@ -310,8 +292,7 @@ console.dir(await authz.explain({ who: alice, canThey: "edit", onWhat: doc }),
 //   { kind: "field",     base,     via }   ← wraps a node reached via the base object
 ```
 
-`explain()` walks the same three edges but does **not** memoize (it needs the
-actual path), so treat it as a debugging tool, not a hot path.
+`explain()` can memoize stable negative paths. It returns a granting path on success and `via: null` on denial. Use it for diagnostics and `check` for authorization. In a `withReadScope`, both can reuse the same tuple reads.
 
 **Manual tracing of the three edges:**
 
@@ -324,6 +305,9 @@ console.log("wildcard:", await authz.listTuples({
 
 // 2. Group memberships
 console.log("groups:", await authz.listTuples({ subject: alice, relation: "member" }));
+console.log("public groups:", await authz.listTuples({
+  subject: { type: "user", id: "*" }, relation: "member",
+}));
 
 // 3. Hierarchy parents of the object
 console.log("parents:", await authz.listTuples({ subject: doc, relation: "parent" }));

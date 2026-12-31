@@ -57,47 +57,23 @@ const authz = new AuthSystem({ storage, schema });
 ### 3. Grant Permissions
 
 ```typescript
-// Grant alice ownership of doc1
-await authz.allow({
-  who: { type: "user", id: "alice" },
-  toBe: "owner",
-  onWhat: { type: "document", id: "doc1" }
-});
-
-// Grant bob viewer access to doc1
-await authz.allow({
-  who: { type: "user", id: "bob" },
-  toBe: "viewer",
-  onWhat: { type: "document", id: "doc1" }
-});
+// Validate the whole batch before sending it to storage.
+await authz.allowMany([
+  { who: { type: "user", id: "alice" }, toBe: "owner", onWhat: { type: "document", id: "doc1" } },
+  { who: { type: "user", id: "bob" }, toBe: "viewer", onWhat: { type: "document", id: "doc1" } },
+]);
 ```
 
 ### 4. Check Permissions
 
 ```typescript
-// Can alice edit doc1?
-const canAliceEdit = await authz.check({
-  who: { type: "user", id: "alice" },
-  canThey: "edit",
-  onWhat: { type: "document", id: "doc1" }
-});
-// => true (alice is owner, owners can edit)
-
-// Can bob edit doc1?
-const canBobEdit = await authz.check({
-  who: { type: "user", id: "bob" },
-  canThey: "edit",
-  onWhat: { type: "document", id: "doc1" }
-});
-// => false (bob is viewer, viewers cannot edit)
-
-// Can bob view doc1?
-const canBobView = await authz.check({
-  who: { type: "user", id: "bob" },
-  canThey: "view",
-  onWhat: { type: "document", id: "doc1" }
-});
-// => true (bob is viewer, viewers can view)
+const onWhat = { type: "document", id: "doc1" } as const;
+const [canAliceEdit, canBobEdit, canBobView] = await authz.checkMany([
+  { who: { type: "user", id: "alice" }, canThey: "edit", onWhat },
+  { who: { type: "user", id: "bob" }, canThey: "edit", onWhat },
+  { who: { type: "user", id: "bob" }, canThey: "view", onWhat },
+]);
+// true, false, true
 ```
 
 ## Working with Groups
@@ -124,7 +100,7 @@ await authz.allow({
 });
 
 // Now both alice and bob can edit project1
-const canAliceEdit = await authz.check({
+const canAliceEditProject = await authz.check({
   who: { type: "user", id: "alice" },
   canThey: "edit",
   onWhat: { type: "project", id: "project1" }
@@ -184,7 +160,7 @@ await authz.removeMember({
 
 ## Using with Prisma (Production)
 
-For production, use the Prisma adapter instead of in-memory:
+For persistence, reuse a Prisma client per process. This example uses Prisma 6.
 
 ```typescript
 import { AuthSystem } from "polizy";
@@ -196,7 +172,7 @@ const storage = PrismaAdapter(prisma);
 const authz = new AuthSystem({ storage, schema });
 ```
 
-See the Prisma schema in `prisma/schema.prisma` for the required database model.
+See the [Prisma guide](../../skills/polizy-storage/references/PRISMA-ADAPTER.md) for client setup and indexes.
 
 ## Next Steps
 

@@ -9,7 +9,7 @@ If polizy isn't behaving as you expect, don't worry. This guide covers the most 
 
 :::tip[First Step: Use `explain()`]
 
-When a permission check returns an unexpected result, your first tool should always be the `explain()` API. It traces the exact evaluation path polizy took to compute its decision:
+When a permission check returns an unexpected result, your first tool should always be the `explain()` API. It returns a granting path on success and `via: null` on denial.
 
 ```ts
 const explanation = await authz.explain({
@@ -19,7 +19,7 @@ const explanation = await authz.explain({
 });
 
 console.log(explanation);
-// Traces the graph path or shows why evaluation stopped
+// A granting path, or null if none was found
 ```
 For details on interpreting traces, see [Listing & Debugging](../guides/listing-and-debugging.md).
 
@@ -32,7 +32,7 @@ For details on interpreting traces, see [Listing & Debugging](../guides/listing-
 * **Symptom:** A check returns `false` when you believe the subject should have access.
 * **Cause:** The permission grant (relationship tuple) might be missing, or your schema does not map the checked action to the relation you granted.
 * **Fix:** 
-  1. Call `explain()` to trace the evaluation path and see where it breaks.
+  1. Use the same subject, object, action and trusted context in `explain()`. A denial does not include a step-by-step trace.
   2. Verify that your schema's `actionToRelations` mapping associates the action (e.g., `edit`) with the relation you granted (e.g., `owner`).
   3. Query your storage backend or use `listTuples()` to confirm the relationship tuple actually exists in the database.
 
@@ -43,7 +43,7 @@ For more information, see [Listing & Debugging](../guides/listing-and-debugging.
 ## MaxDepthExceededError thrown
 
 * **Symptom:** A check fails and throws a `MaxDepthExceededError`.
-* **Cause:** The evaluation traversed a chain of group memberships or parent-child hierarchies deeper than `defaultCheckDepth` (which defaults to 20), or encountered a cycle in your relationships (e.g., Team A is a member of Team B, and Team B is a member of Team A).
+* **Cause:** The evaluation reached the depth limit while traversing group memberships or parent-child hierarchies. The default `defaultCheckDepth` is 20.
 * **Fix:**
   * If your nested hierarchy is legitimately deeper than 20 levels, raise `defaultCheckDepth` in your `AuthSystem` configuration:
     ```ts
@@ -90,36 +90,19 @@ For more information, see [How Checks Resolve](../core-concepts/how-checks-resol
 
 ## Prisma grants duplicate / upserts fail
 
-* **Symptom:** Duplicate relationship tuples appear in your database, or upsert writes fail with unique constraint violations.
-* **Cause:** The database is missing the compound unique constraint on the tuple table. Without this constraint, the database cannot safely deduplicate writes.
-* **Fix:** Add the required `PolizyTuple` model to your Prisma schema:
-  1. Open your `schema.prisma` file and add the model:
-     ```prisma
-     model PolizyTuple {
-       id          String  @id @default(cuid())
-       subjectType String
-       subjectId   String
-       relation    String
-       objectType  String
-       objectId    String
-       condition   Json?
+Compare the generated client or contract and the database against the [Prisma models](../storage/prisma.md). Check the model and field names and verify the actual unique keys.
 
-       @@unique([subjectType, subjectId, relation, objectType, objectId])
-       @@index([subjectType, subjectId, relation])
-       @@index([objectType, objectId, relation])
-     }
-     ```
-  2. Run `prisma generate` to update the client.
-  3. Run `prisma migrate dev` to apply the unique constraint to your database.
+* `PolizyTuple` requires `@@unique([subjectType, subjectId, relation, objectType, objectId])`. The condition is a property of the grant. It does not participate in the key.
+* `PolizyRole` requires `@@unique([tenant, key])` when using `PrismaRoleCatalog`.
 
-For more information, see [Prisma Storage Adapter](../storage/prisma.md).
+If a write fails, inspect which constraint the database reports. A repeated grant with the same key should preserve its ID and update the condition only when supplied.
 
 ---
 
 ## An id containing '#' didn't behave as expected
 
 * **Symptom:** You use an object ID containing a `#` (e.g., `document:doc1#summary`) but permissions from the base object (`doc1`) do not flow to the field, or the ID is treated as a literal string.
-* **Cause:** Starting in version 0.3.0, field splitting is opt-in for safety. IDs containing `#` are treated as literal strings unless the object type is explicitly listed in `fieldLevelObjects`.
+* **Cause:** Field splitting is opt-in for safety. IDs containing `#` are treated as literal strings unless the object type is explicitly listed in `fieldLevelObjects`.
 * **Fix:** Add the object type to the `fieldLevelObjects` array in your schema definition:
   ```ts
   const schema = defineSchema({
@@ -141,7 +124,7 @@ For more information, see [Field-Level Permissions](../guides/field-level-permis
 
 * **Symptom:** Calling helper methods like `addMember`, `removeMember`, `setParent`, or `removeParent` throws an error.
 * **Cause:** The helper cannot infer which relation to use because your schema defines multiple group or hierarchy relations.
-* **Fix:** Explicitly specify the relation name using the `as` option. Inference only works when there is exactly one group or hierarchy relation in the schema:
+* **Fix:** Specify `as` or configure `defaultGroupRelation` or `defaultHierarchyRelation`. Otherwise polizy infers one eligible relation. The role scaffold excludes `assignee` from inference.
   ```ts
   // If your schema defines both "member" and "admin_member" relations
   await authz.addMember({ member: user, group, as: "member" });
@@ -166,19 +149,15 @@ For more information, see [Field-Level Permissions](../guides/field-level-permis
 
 ## check() is slow for one user who owns many objects
 
-**Symptom:** checks for one subject take far longer than for others, and the
-storage log shows `WHERE subjectType = ? AND subjectId = ?` with no relation or
-object filter returning thousands of rows.
+Compare statement counts and returned rows for a single check by a user with few grants and a user with many. Look for reads that return unrelated grants.
 
-**Cause:** polizy versions before 0.6.1 loaded a subject's whole tuple set on
-every read pass, so a user who had created thousands of objects paid for all of
-them on every check.
+* Direct-grant lookups target the checked object. Membership lookups use the subject and group relation. Check that the adapter forwards these filters and that the database can use the [corresponding indexes](../storage/adapter-reference.md#key-specifications).
+* `preload: true` reads every visible tuple. Keep preloading to small, bounded stores.
+* If one object has thousands of individual grants for the same audience, consider [group membership](../guides/team-access.md) to represent that audience once.
 
-**Fix:** upgrade to 0.6.1 or later. Direct-grant reads are now keyed on the
-checked object and membership reads on subject + group relation, so a subject's
-unrelated tuples are never read. If instead a specific *object* is slow, it has
-a very large ACL of individually named subjects; grant that audience through a
-group relation.
+## A page issues too many queries
+
+Compare the SQL count for one row and one page. Replace individual checks with `checkMany` and use a request-local `withReadScope` for mixed operations. If counts still grow with distinct IDs, check that the adapter and any transaction or snapshot wrappers expose `findTuplesBatch`. Measure returned rows too. An unbounded preload can hide a transfer bottleneck behind one statement. See [Performance](../performance/overview.md).
 
 ## consistency: 'strong' seems ignored
 
@@ -186,7 +165,7 @@ group relation.
 * **Cause:** The storage adapter in use does not support snapshot reads (it does not implement `withSnapshot`). polizy transparently falls back to live reads when the adapter cannot serve a snapshot.
 * **Fix:**
   * Ensure you are using a storage adapter that implements `withSnapshot` (such as `InMemoryStorageAdapter` or `PrismaStorageAdapter`).
-  * If using `PrismaStorageAdapter`, pass `snapshotIsolationLevel: "RepeatableRead"` to support isolation (e.g., when running Postgres MVCC).
+  * On PostgreSQL, set `snapshotIsolationLevel: "RepeatableRead"` on a root-client Prisma adapter. For a transaction client, set isolation on the caller’s transaction. On SQLite, leave `snapshotIsolationLevel` unset.
 
 For more information, see [Consistency](../performance/consistency.md).
 

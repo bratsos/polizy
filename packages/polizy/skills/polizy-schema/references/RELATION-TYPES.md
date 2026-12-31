@@ -196,22 +196,10 @@ alice → member → frontendTeam → member → engineeringDept → viewer → 
 
 ### Important: Depth Limits
 
-Polizy has a default depth limit of **20** (was 10 in 0.2.x and earlier) to prevent runaway traversal. If your group nesting is deeper, increase it:
-
-```typescript
-const authz = new AuthSystem({
-  storage,
-  schema,
-  defaultCheckDepth: 30,        // raise if your graphs are deeper
-  maxDepthBehavior: "throw",    // 0.3.0 default: throws MaxDepthExceededError past the limit
-  // maxDepthBehavior: "deny",  // old behavior: silently return false
-});
-```
-
-> **0.3.0:** exceeding `defaultCheckDepth` now throws `MaxDepthExceededError`
-> instead of silently returning `false`. Set `maxDepthBehavior: "deny"` to keep
-> the old silent-deny behavior. Per-check memoization means wide/deep group and
-> folder graphs resolve in roughly linear time and cycles terminate safely.
+`defaultCheckDepth` defaults to 20 combined group and hierarchy hops.
+Inspect cycles and verify the intended depth before increasing the cap.
+`maxDepthBehavior: "throw"` raises `MaxDepthExceededError` by default.
+Use `"deny"` to reject paths beyond the limit. `explain()` skips those paths.
 
 ### Group Relation Example
 
@@ -247,12 +235,12 @@ await authz.check({ who: alice, canThey: "edit", onWhat: project1 }); // true
 await authz.check({ who: bob, canThey: "edit", onWhat: project1 });   // true
 ```
 
-### Multiple Group Relations (0.3.0)
+### Multiple Group Relations
 
 A schema can declare several `group` relations (e.g. `member` for teams and
-`orgMember` for organizations). `check()` traverses **all** of them. When more
-than one exists, `addMember`/`removeMember` need `as` to know which to write
-(with exactly one group relation, `as` is inferred):
+`orgMember` for organizations). `check()` traverses **all** of them. When several
+are eligible, pass `as` to `addMember` and `removeMember` or configure
+`defaultGroupRelation`.
 
 ```typescript
 relations: {
@@ -369,12 +357,12 @@ await authz.allow({ who: alice, toBe: "viewer", onWhat: rootFolder });
 await authz.check({ who: alice, canThey: "view", onWhat: doc1 }); // true
 ```
 
-### Multiple Hierarchy Relations (0.3.0)
+### Multiple Hierarchy Relations
 
 You can declare several `hierarchy` relations to model independent containment
 axes — e.g. a document's `folderParent` and its `orgParent`. `check()` follows
-all hierarchy edges. When more than one exists, `setParent`/`removeParent` need
-`as` (inferred when there's exactly one):
+all hierarchy edges. When several are eligible, pass `as` to `setParent` and
+`removeParent` or configure `defaultHierarchyRelation`.
 
 ```typescript
 relations: {
@@ -497,9 +485,8 @@ alice → member → engineering → editor → projectFolder ← parent ← doc
 | Use case | Specific access | Team-based access | Folder/file structures |
 | Requires config | Just relation definition | Just relation definition | Also needs `hierarchyPropagation` |
 | Traversal direction | Direct lookup | User → Groups → Permissions | Resource → Parents → Permissions |
-| Multiple allowed (0.3.0) | n/a | Yes — disambiguate writes with `as` | Yes — disambiguate writes with `as` |
+| Multiple allowed | n/a | Yes — disambiguate writes with `as` | Yes — disambiguate writes with `as` |
 
-> **Conditions apply to any relation.** Tuples written by `allow`/`addMember`/`setParent`
-> can carry a `when` condition (time window and/or attribute predicates) evaluated
-> against the per-check `context`. See the conditions section in the parent SKILL and
-> [polizy-patterns](../../polizy-patterns/SKILL.md).
+Conditions apply to any relation. Pass `when` to `allow` or `condition` to
+`addMember` and `setParent`. Supply `context` for attribute checks. See
+[polizy-patterns](../../polizy-patterns/SKILL.md).

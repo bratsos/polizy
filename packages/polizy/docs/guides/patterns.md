@@ -79,7 +79,7 @@ await authz.allow({ who: charlie, toBe: "editor", onWhat: project });
 
 **Why?**
 - Easier to manage (add/remove from group)
-- Fewer tuples in storage
+- Reusable memberships reduce duplicated grants when a group shares many objects
 - Clear organizational structure
 - When someone joins the team, they automatically get access
 
@@ -194,14 +194,14 @@ await authz.allow({ who: engineeringDept, toBe: "viewer", onWhat: codeRepo });
 Use conditions for time-limited permissions:
 
 ```typescript
-// Contractor access for Q1
+// Contractor access for 30 days
 await authz.allow({
   who: contractor,
   toBe: "editor",
   onWhat: project,
   when: {
-    validSince: new Date("2024-01-01"),
-    validUntil: new Date("2024-03-31")
+    validSince: new Date(),
+    validUntil: new Date(Date.now() + 30 * 86_400_000)
   }
 });
 
@@ -211,14 +211,14 @@ await authz.allow({
   toBe: "viewer",
   onWhat: onboardingDocs,
   when: {
-    validSince: new Date("2024-02-15") // Start date
+    validSince: new Date(Date.now() + 86_400_000) // Starts in 24 hours
   }
 });
 ```
 
 ### Pattern: Multi-Tenant Isolation
 
-Use object types to separate tenants:
+Use globally unique IDs and scope application queries to the authenticated tenant. A parent link supports inheritance and cannot enforce isolation on its own.
 
 ```typescript
 // Each tenant is a separate "organization" object
@@ -267,7 +267,7 @@ const schema = defineSchema({
 
 ### Pattern: Field-Level Access
 
-Protect sensitive fields within documents:
+For types in `fieldLevelObjects`, a base grant permits all fields for that action. Grant only specific fields to partial-access users.
 
 ```typescript
 // See Advanced Usage guide for details
@@ -283,11 +283,11 @@ await authz.allow({
   onWhat: { type: "employee", id: "emp1#salary" }
 });
 
-// General access to employee record
+// Employee receives only the named field
 await authz.allow({
   who: employee,
   toBe: "viewer",
-  onWhat: { type: "employee", id: "emp1" }
+  onWhat: { type: "employee", id: "emp1#name" }
 });
 ```
 
