@@ -1,5 +1,12 @@
 # polizy-prisma8-tests
 
+## 0.0.4
+
+### Patch Changes
+
+- Updated dependencies [e8498be]
+  - polizy@0.9.0
+
 ## 0.0.3
 
 ### Patch Changes

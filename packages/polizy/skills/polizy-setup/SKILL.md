@@ -4,7 +4,7 @@ description: Setup and installation guide for the polizy authorization library. 
 license: MIT
 metadata:
   author: bratsos
-  version: "0.8.1"
+  version: "0.9.0"
   repository: https://github.com/bratsos/polizy
 ---
 

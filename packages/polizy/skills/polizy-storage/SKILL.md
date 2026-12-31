@@ -4,7 +4,7 @@ description: Storage adapter setup for polizy authorization. Use when configurin
 license: MIT
 metadata:
   author: bratsos
-  version: "0.8.1"
+  version: "0.9.0"
   repository: https://github.com/bratsos/polizy
 ---
 
